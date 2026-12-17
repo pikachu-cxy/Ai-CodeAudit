@@ -64,7 +64,7 @@ export const MENU_GROUPS: { id: string; label: string; items: { id: SettingsSect
       { id: "llm-api", label: "API 连接" },
       { id: "llm-models", label: "任务模型" },
       { id: "llm-auto", label: "扫描自动化" },
-      { id: "deep-audit-budget", label: "Deep Audit V1 预算" },
+      { id: "deep-audit-budget", label: "AI 审计预算" },
     ],
   },
   {
@@ -104,7 +104,7 @@ export const SECTION_TITLES: Record<SettingsSection, string> = {
   "llm-api": "LLM API 连接",
   "llm-models": "按任务配置模型",
   "llm-auto": "扫描后自动化",
-  "deep-audit-budget": "Deep Audit V1 预算",
+  "deep-audit-budget": "AI 审计预算",
   "audit-strategy": "审计风格与关注重点",
   "audit-skills": "审计 Skill 管理",
   "audit-endpoint": "端点驱动审计",
@@ -161,7 +161,7 @@ export const SYSTEM_CATEGORIES: SystemCategory[] = [
   {
     id: "automation",
     label: "扫描自动化",
-    description: "扫描完成后自动触发 LLM 深度审计等自动化行为。",
+    description: "设置扫描完成后的 AI 审计和误报研判。",
     sections: ["llm-auto"],
     fields: ["llm_code_audit_enabled", "llm_enabled"],
   },
@@ -209,7 +209,7 @@ export const SYSTEM_CATEGORIES: SystemCategory[] = [
   {
     id: "advanced",
     label: "高级设置",
-    description: "端点驱动审计与 Agent 工具轮次等进阶参数。Agent 专属 Prompt 请到「Agent 配置」维护。",
+    description: "这里配置端点驱动审计和单次模型请求参数。",
     sections: ["audit-endpoint", "audit-advanced"],
     fields: [
       "llm_endpoint_audit_max_controllers", "llm_endpoint_max_related_files",
@@ -1141,7 +1141,7 @@ export function SettingsModal({
                 onChange={(e) => setForm({ ...form, llm_code_audit_enabled: e.target.checked })}
               />
               <span>
-                扫描完成后自动进行 <strong className="font-normal text-slate-300">LLM 端点审计</strong>
+                默认在静态扫描后执行 <strong className="font-normal text-slate-300">AI 审计（可由项目或扫描覆盖）</strong>
                 （含 Jenkins / webhook 触发的任务）
                 <span className="mt-1 block text-xs text-slate-500">
                   需已配置 LLM API Key。耗时较长，适合夜间或主干；不建议每条 MR 默认打开。工具栏按钮仍可手动补跑。
@@ -1258,10 +1258,14 @@ export function SettingsModal({
         return (
           <div className="space-y-4">
             <p className="text-xs text-slate-500">
+              此处的轮次只用于端点驱动审计。多 Agent 审计请前往
+              <a className="underline text-accent-glow" href="/llm?tab=budget">LLM 设置 → AI 审计预算</a>。
+            </p>
+            <p className="text-xs text-slate-500">
               超大项目：先用轻量 Origin 做业务理解，再按风险选出 Top-N 业务域分批 Goal 验证。验证阶段由 LLM 自主 finish；下方为安全上限与分域参数。
             </p>
             <label className="text-sm text-slate-400 block">
-              验证阶段安全上限（轮次，跨域合计）
+              端点验证轮次上限（跨域合计）
               <input
                 className="input mt-1"
                 type="number"
@@ -1375,7 +1379,7 @@ export function SettingsModal({
                 />
               </label>
               <label className="text-sm text-slate-400 block">
-                LLM 最大输出 Token
+                单次请求最大输出 Token
                 <input
                   className="input mt-1"
                   type="number"

@@ -144,7 +144,7 @@ def _to_out(row: AgentDefinition) -> AgentOut:
         max_files=row.max_files,
         max_tokens=row.max_tokens,
         effective_model=resolve_model(task, explicit=row.model_override or None),
-        execution_wired=bool(row.enabled and row.role in ("planner", "worker")),
+        execution_wired=bool(row.enabled and row.role in AGENT_ROLES),
         created_at=dt_iso(row.created_at),
         updated_at=dt_iso(row.updated_at),
     )
@@ -192,7 +192,7 @@ async def capabilities() -> dict:
         },
         "note": (
             "Deep Audit V1 可选择已启用的 Planner 和 1–3 个 Worker，按擅长方向分配任务，每批最多两个不同 Worker 同时执行。"
-            "MCP / Skill 未授予执行权限。"
+            "Skill 可绑定 Worker，Reviewer 和 Reporter 只处理已保存的证据索引，不授权 MCP。"
             "候选 Finding 必须带代码证据且保持 UNREVIEWED/PENDING，只有人工复核才能确认。"
             "effective_model 来自现有 LLM 设置解析，此端点不做任何模型调用。"
         ),

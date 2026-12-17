@@ -342,6 +342,7 @@ async def api_delete_project(project_id: int, db: AsyncSession = Depends(get_db)
 @router.post("/projects/{project_id}/scans/upload", response_model=ScanSummary)
 async def api_project_upload_scan(
     project_id: int,
+    ai_audit: str | None = Form(None),
     file: UploadFile = File(...),
     name: str | None = Form(None),
     db: AsyncSession = Depends(get_db),
@@ -361,7 +362,7 @@ async def api_project_upload_scan(
                 raise HTTPException(413, "上传文件超过大小限制")
             tmp.write(chunk)
     try:
-        scan = await create_upload_scan(db, tmp_path, name, project_id=project_id)
+        scan = await create_upload_scan(db, tmp_path, name, project_id=project_id, ai_audit=ai_audit)
     except DuplicateProjectNameError as exc:
         raise HTTPException(status_code=409, detail=duplicate_project_http_detail(exc)) from exc
     except ValueError as exc:
@@ -397,6 +398,7 @@ async def api_project_gitlab_scan(
             name=body.name,
             project_id=project_id,
             scan_kind=ScanKind.AD_HOC,
+            ai_audit=body.ai_audit,
             notify_emails=body.notify_emails,
             report_severities=body.report_severities,
         )

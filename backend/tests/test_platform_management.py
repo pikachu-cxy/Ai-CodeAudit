@@ -165,7 +165,7 @@ class PlatformManagementApiTests(unittest.TestCase):
             )
             self.assertEqual(created.status_code, 201, created.text)
             self.assertEqual(created.json()["effective_model"], "my-private-model")
-            self.assertFalse(created.json()["execution_wired"])
+            self.assertTrue(created.json()["execution_wired"])
 
         self._with_client(scenario)
 

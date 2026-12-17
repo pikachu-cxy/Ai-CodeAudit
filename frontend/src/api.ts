@@ -6,6 +6,11 @@ export type RetestVerdict = "fixed" | "still_present" | "inconclusive" | "skippe
 export type RetestMethod = "pattern" | "semgrep_rule" | "dep_exploit" | "llm" | "manual";
 export type DiffStatus = "fixed" | "regressed" | "new" | "unchanged";
 export type Severity = "CRITICAL" | "HIGH" | "MEDIUM" | "LOW" | "INFO" | "UNKNOWN";
+export type ReviewerInfo = {
+  slug: string;
+  evidence: { score: number; checks: Record<string, boolean> };
+};
+
 export type AiVerdict = "pending" | "real_vuln" | "false_positive" | "uncertain" | "skipped";
 export type ReviewStatus = "unreviewed" | "confirmed" | "false_positive" | "fixed";
 export type ExternalReviewStatus = "unreviewed" | "vuln_exists" | "false_positive" | "fixed_claimed";
@@ -1070,12 +1075,56 @@ export interface AuditSkill {
   instructions?: string;
   references?: Record<string, string>;
 }
+export interface Advisory {
+  reviewer?: { status: string; text: string; facts?: number[] };
+  reporter?: { status: string; text: string; facts?: number[] };
+  evidence_rows: number;
+  truncated: boolean;
+}
+
+export type MethodRef = { id: string; version: string };
+export type AuditOptions = {
+  auto?: boolean; team_id?: string; skills?: MethodRef[];
+  profile?: "stable" | "balanced" | "broad";
+  rounds?: number; seconds?: number; max_tasks?: number; paths?: string[];
+};
+export type TeamSpec = { planner: string; workers: string[]; reviewer: string; reporter: string; focus: DeepAuditFocus[] };
+export type ServerTeam = TeamSpec & { id: string; name: string; version: number };
+type RoundBudget = { requested: number; ceiling: number };
+export type AuditCheck = {
+  round_budget?: RoundBudget;
+  sources?: Record<string, string>;
+  fee_mode?: AuditFees['mode'];
+  revision: string; configured: boolean;
+  limits: {rounds:number; seconds:number; max_tasks:number; tokens:number};
+  roles: {name:string; rounds:number; tokens:number}[];
+};
+export type AuditSettings = {
+  system: Required<AuditOptions>; can_edit_project: boolean;
+  layers: {system: AuditOptions; project?: AuditOptions; scan?: AuditOptions};
+  inherited: Required<AuditOptions>; effective: Required<AuditOptions>;
+  inherited_sources: Record<string, string>; teams: ServerTeam[]; configured: boolean;
+};
+export type AuditMeta = {
+  round_budget?: RoundBudget;
+  revision?: string;
+  settings: Required<AuditOptions>; sources: Record<string, string>; planning: string;
+  trigger: string; team: Partial<ServerTeam>;
+};
+export type AuditPreview = {plan_id?: string; tasks: {agent_id: string; goal: string}[]; config: AuditMeta;
+  budget: {max_iterations: number; timeout_seconds: number}; tokens: number; planner_result?: DeepAuditPlannerResult};
+
 export interface SkillAuditOptions {
+  worker_slugs?: string[];
+  reviewer_slug?: string;
+  reporter_slug?: string;
   skills: { id: string; version: string }[];
   profile: "stable" | "balanced" | "broad";
   budget: { max_iterations: number; timeout_seconds: number };
 }
 export interface SkillAuditRun {
+  advisory?: Advisory;
+  usage?: { total_tokens?: number; estimated_tokens?: number };
   id: number;
   status: string;
   profile: string;
@@ -1083,7 +1132,7 @@ export interface SkillAuditRun {
   created_at: string;
   error_message: string | null;
   skills: { id: string; name: string; version: string; sha256: string }[];
-  results: { id: string; status: string; rounds: number; tools: number; findings: number; added: number; files_read: string[]; summary?: string; candidates: Record<string, unknown>[] }[];
+  results: { id: string; status: string; rounds: number; tools: number; findings: number; added: number; coverage: string; files_read: string[]; summary?: string; candidates: Record<string, unknown>[] }[];
 }
 
 
@@ -1153,6 +1202,9 @@ export interface DeepAuditScope {
 }
 
 export interface DeepAuditLineup {
+  reviewer_slug?: string;
+  reporter_slug?: string;
+  plan_id?: string;
   planner_slug?: string | null;
   worker_slugs?: string[];
 }
@@ -1168,12 +1220,25 @@ interface DeepAuditRoleSnapshot {
   specialties: DeepAuditFocus[];
 }
 
+export type AuditFees =
+  | { mode: "unlimited" }
+  | { mode: "notify"; threshold_cny: number; input_per_million: number; output_per_million: number };
+
 interface DeepAuditRunConfig {
+  fees?: AuditFees;
+  limit_task_share?: boolean;
+  policy?: Record<string,number>;
+  audit_config?: AuditMeta;
+  bindings?: Record<string,string>;
+  skills?: {name:string; version:string}[];
+  advisory?: Advisory;
   lineup?: { planner: DeepAuditRoleSnapshot | null; workers: DeepAuditRoleSnapshot[] };
   planner_result?: DeepAuditPlannerResult;
 }
 
 export interface DeepAuditBudgetSettings {
+  default_rounds?: number;
+  fees?: AuditFees;
   max_llm_rounds: number;
   max_tool_calls: number;
   max_total_tokens: number;
@@ -1210,6 +1275,7 @@ export interface DeepAuditPlanTask {
 }
 
 export interface DeepAuditPlan {
+  plan_id: string;
   scan_id: number;
   revision: string;
   scope: {
@@ -1223,6 +1289,10 @@ export interface DeepAuditPlan {
 }
 
 export interface DeepAuditBudgetUsage {
+  worker_stop_reason?: string;
+  progress_log?: string[];
+  stop?: { scope: string; dimension: string; limit: number; required?: number; remaining?: number };
+  reserved_tokens?: Record<string,number>;
   policy?: Record<string, number>;
   llm_rounds?: number;
   tool_calls?: number;
@@ -1272,6 +1342,10 @@ export interface DeepAuditEvidence {
 }
 
 export interface DeepAuditFact {
+  review?: {
+    status: ReviewStatus; severity: string; rule: string; file: string; line: number;
+    ai_verdict?: AiVerdict; ai_confidence?: number | null; reviewer?: ReviewerInfo | null;
+  } | null;
   id: number;
   run_id: number;
   task_id: number | null;
@@ -1287,6 +1361,10 @@ export interface DeepAuditFact {
 }
 
 export interface DeepAuditTaskState {
+  history_count?: number;
+  saved_code_count?: number;
+  budget_usage?: DeepAuditBudgetUsage;
+  coverage: string;
   id: number;
   agent_id: string;
   task_type: string;
@@ -1328,6 +1406,7 @@ export interface AuditGraph {
 }
 
 export interface DeepAuditSummary {
+  resume_blocker?: string | null;
   active_tasks: { id: number; agent_id: string; status: string; task_type: string }[];
   task_concurrency_limit: number;
   run: {
@@ -1352,6 +1431,8 @@ export interface DeepAuditSummary {
     status: string;
     priority: number;
   } | null;
+  planner_summary?: { history_count: number; stalled_ids: number[]; task_groups?: Record<string, number[]> };
+  coverage_summary?: { planned: number; completed: number; skipped: number; incomplete: number[]; limited: number[] };
   tasks: DeepAuditTaskState[];
   budget_usage: DeepAuditBudgetUsage;
   fact_counts: Record<string, number>;
@@ -1468,7 +1549,7 @@ export const api = {
   },
   validateSkillBundle: (file: File) => {
     const form = new FormData(); form.append("file", file);
-    return request<{ skills: { path: string; manifest: AuditSkill["manifest"] & { id: string; name: string; version: string }; instructions: string; references: Record<string, string>; binary_files: string[]; sha256: string }[] }>("/skills/validate-bundle", { method: "POST", body: form });
+    return request<{ errors: { path: string; message: string }[]; skills: { path: string; manifest: AuditSkill["manifest"] & { id: string; name: string; version: string }; instructions: string; reference_sizes: Record<string, number>; stored_files: string[]; binary_files: string[]; sha256: string }[] }>("/skills/validate-bundle", { method: "POST", body: form });
   },
   installSkillBundle: (file: File, paths: string[]) => {
     const form = new FormData(); form.append("file", file); form.append("paths", JSON.stringify(paths));
@@ -1484,7 +1565,7 @@ export const api = {
     triggerBlobDownload(blob, `${id}-${version}.zip`);
   },
   auditRuns: (scanId: number) => request<SkillAuditRun[]>(`/scans/${scanId}/audit-runs`),
-  skillAuditPlan: (scanId: number, options: SkillAuditOptions) => request<{ model: string; profile: string; budget: SkillAuditOptions["budget"] }>(`/scans/${scanId}/llm-audit/plan`, { method: "POST", body: JSON.stringify(options) }),
+  skillAuditPlan: (scanId: number, options: SkillAuditOptions) => request<{ model: string; profile: string; max_total_tokens: number; budget: SkillAuditOptions["budget"] }>(`/scans/${scanId}/llm-audit/plan`, { method: "POST", body: JSON.stringify(options) }),
   authConfig: () => request<AuthConfig>("/auth/config", { skipAuth: true }),
   login: (username: string, password: string) =>
     request<{
@@ -1544,8 +1625,23 @@ export const api = {
     request<{ ok: boolean; id: number }>(`/projects/${id}/whitelist/${entryId}`, {
       method: "DELETE",
     }),
-  uploadProjectScan: async (projectId: number, file: File, name?: string) => {
+  auditSettings: (projectId?: number | null, scanId?: number) =>
+    request<AuditSettings>("/ai-audit/settings" + (scanId ? "?scan_id=" + scanId : projectId ? "?project_id=" + projectId : "")),
+  publishTeam: (team: TeamSpec & { name: string }) =>
+    request<ServerTeam>("/ai-audit/teams", { method: "POST", body: JSON.stringify(team) }),
+  auditDefaults: (options: AuditOptions, projectId?: number) =>
+    request("/ai-audit/defaults" + (projectId ? "?project_id=" + projectId : ""), {method: "PUT", body: JSON.stringify(options)}),
+  saveAuditOptions: (id: number, options: AuditOptions) =>
+    request("/scans/" + id + "/ai-audit/settings", {method: "PUT", body: JSON.stringify(options)}),
+  checkAudit: (options: AuditOptions, projectId?: number | null) =>
+    request<AuditCheck>("/ai-audit/check" + (projectId ? "?project_id=" + projectId : ""), {method: "POST", body: JSON.stringify(options)}),
+  previewAudit: (id: number, options: AuditOptions) =>
+    request<AuditPreview>("/scans/" + id + "/ai-audit/preview", {method: "POST", body: JSON.stringify(options)}),
+  startAudit: (id: number, options: AuditOptions, plan_id?: string, expected_config?: string) =>
+    request<{run_id: number}>("/scans/" + id + "/llm-audit", {method: "POST", body: JSON.stringify({ai_audit: options, plan_id, expected_config})}),
+  uploadProjectScan: async (projectId: number, file: File, name?: string, ai?: AuditOptions) => {
     const form = new FormData();
+    if (ai) form.append("ai_audit", JSON.stringify(ai));
     form.append("file", file);
     if (name) form.append("name", name);
     return request<ScanSummary>(`/projects/${projectId}/scans/upload`, { method: "POST", body: form });
@@ -1553,6 +1649,7 @@ export const api = {
   gitlabProjectScan: (
     projectId: number,
     body: {
+      ai_audit?: AuditOptions;
       name?: string;
       project_url?: string;
       branch?: string;
@@ -1760,8 +1857,9 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),
-  uploadScan: async (file: File, name?: string, projectId?: number, scanLanguages?: string[]) => {
+  uploadScan: async (file: File, name?: string, projectId?: number, scanLanguages?: string[], ai?: AuditOptions) => {
     const form = new FormData();
+    if (ai) form.append("ai_audit", JSON.stringify(ai));
     form.append("file", file);
     if (name) form.append("name", name);
     if (projectId != null) form.append("project_id", String(projectId));
@@ -1769,6 +1867,7 @@ export const api = {
     return request<ScanSummary>("/scans/upload", { method: "POST", body: form });
   },
   gitlabScan: (body: {
+      ai_audit?: AuditOptions;
     name?: string;
     project_url: string;
     branch?: string;
@@ -2063,7 +2162,7 @@ export const api = {
     request<{ ok: boolean; id: number; slug: string }>(`/agents/${id}`, { method: "DELETE" }),
 
   // ---- Deep Audit V1: opt-in Planner / Worker / blackboard ----
-  getDeepAuditBudget: () => request<DeepAuditBudgetSettings>("/deep-audit/settings"),
+  getDeepAuditBudget: () => request<DeepAuditBudgetSettings>("/deep-audit/settings?include_defaults=true"),
   updateDeepAuditBudget: (budget: DeepAuditBudgetSettings) =>
     request<DeepAuditBudgetSettings>("/deep-audit/settings", {
       method: "PUT",
@@ -2094,13 +2193,13 @@ export const api = {
       `/deep-audit/runs/${runId}/evidence/${id}/source`),
   deepAuditSummary: (runId: number) =>
     request<DeepAuditSummary>(`/deep-audit/runs/${runId}`),
-  deepAuditFacts: (runId: number, factType?: string) =>
-    request<{ facts: DeepAuditFact[]; count: number }>(
-      `/deep-audit/runs/${runId}/facts${factType ? `?fact_type=${encodeURIComponent(factType)}` : ""}`,
+  deepAuditFacts: (runId: number, factType?: string, after = 0) =>
+    request<{ facts: DeepAuditFact[]; count: number; next_id?: number | null }>(
+      `/deep-audit/runs/${runId}/facts?limit=200&after_id=${after}${factType ? `&fact_type=${encodeURIComponent(factType)}` : ""}`,
     ),
-  deepAuditEvents: (runId: number, limit = 40) =>
-    request<{ events: DeepAuditEvent[]; count: number }>(
-      `/deep-audit/runs/${runId}/events?limit=${limit}`,
+  deepAuditEvents: (runId: number, limit = 40, before?: number) =>
+    request<{ events: DeepAuditEvent[]; count: number; next_id?: number | null }>(
+      `/deep-audit/runs/${runId}/events?limit=${limit}${before ? `&before_id=${before}` : ""}`,
     ),
   deepAuditCancel: (runId: number) =>
     request<{ ok: boolean; run_id: number; active: boolean; status: string }>(

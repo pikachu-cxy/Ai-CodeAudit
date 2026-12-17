@@ -1140,18 +1140,13 @@ def _source_context_for_review(project_path: Path, finding: dict) -> str:
         return (finding.get("code_snippet") or "")[:2000]
 
 
-async def review_llm_findings(findings: list[dict], project_path: Path) -> list[dict]:
-    """Second-opinion AI review for LLM deep-audit findings."""
+async def review_llm_findings(findings: list[dict], project_path: Path, *, reviewer: dict | None = None) -> list[dict]:
+    """Reviewer uses the originating run's frozen role, or the built-in role."""
+    reviewer = reviewer or {}
+    task = reviewer.get("model_task", "deep")
+    instructions = reviewer.get("system_prompt") or ""
     if not is_llm_configured():
-        return [
-            {
-                "finding_id": f["id"],
-                "verdict": AiVerdict.SKIPPED.value,
-                "confidence": 0.0,
-                "reason": llm_not_configured_message(),
-            }
-            for f in findings
-        ]
+        return []
 
     all_results: list[dict] = []
     batch_size = 8
@@ -1170,8 +1165,6 @@ async def review_llm_findings(findings: list[dict], project_path: Path) -> list[
                     "category": f.get("category"),
                     "severity": f.get("severity"),
                     "title": f.get("message"),
-                    "initial_analysis": f.get("ai_reason"),
-                    "initial_confidence": f.get("ai_confidence"),
                     "file": rel_path,
                     "line": f.get("line_start"),
                     "code_snippet": (f.get("code_snippet") or "")[:1500],
@@ -1183,32 +1176,38 @@ async def review_llm_findings(findings: list[dict], project_path: Path) -> list[
         try:
             text = await chat_completion(
                 [
-                    {"role": "system", "content": LLM_REVIEW_PROMPT},
+                    {"role": "system", "content": instructions + "\n" + LLM_REVIEW_PROMPT},
                     {
                         "role": "user",
                         "content": f"请复审以下 {len(payload)} 条 LLM 深度审计发现：\n\n{user_content}",
                     },
                 ],
-                task="deep",
+                task=task, model=reviewer.get("model_override") or None,
                 temperature=0.1,
                 max_tokens=4096,
-                timeout=effective_llm_timeout(2, task="deep"),
+                timeout=effective_llm_timeout(2, task=task),
             )
             text = extract_json_from_llm_text(text)
             results = json.loads(text)
             if isinstance(results, dict):
                 results = results.get("findings", [results])
             if isinstance(results, list):
-                all_results.extend(results)
-        except Exception as exc:
-            logger.exception("LLM re-review batch failed")
-            all_results.extend(
-                {
-                    "finding_id": f["id"],
-                    "verdict": AiVerdict.UNCERTAIN.value,
-                    "confidence": 0.0,
-                    "reason": f"AI 复审失败: {exc}",
-                }
-                for f in batch
-            )
+                ids = {f["id"] for f in batch}
+                for item in results:
+                    if not isinstance(item, dict) or not str(item.get("finding_id", "")).isascii():
+                        continue
+                    fid = str(item.get("finding_id", ""))
+                    if not fid.isdecimal() or len(fid) > 20 or int(fid) not in ids:
+                        continue
+                    if item.get("verdict") not in ("real_vuln", "false_positive", "uncertain"):
+                        continue
+                    if not isinstance(item.get("reason"), str) or not item["reason"].strip():
+                        continue
+                    confidence = item.get("confidence")
+                    if type(confidence) not in (float, int) or not 0 <= confidence <= 1:
+                        item["confidence"] = None
+                    all_results.append(item)
+        except Exception:
+            # Failed batches remain pending rather than receiving a fabricated verdict.
+            logger.exception("Reviewer batch failed")
     return all_results

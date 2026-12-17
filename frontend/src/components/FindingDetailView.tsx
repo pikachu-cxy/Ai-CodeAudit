@@ -1,3 +1,4 @@
+import { ReviewerResult } from "./ReviewerResult";
 import { useCallback, useEffect, useState } from "react";
 import {
   api,
@@ -29,7 +30,7 @@ import {
   type PocHttpRequest,
   type VerificationPoc,
 } from "../lib/findingUtils";
-import { vulnDisplayId } from "../lib/auditUtils";
+import { findingTitle, vulnDisplayId } from "../lib/auditUtils";
 import { copyTextToClipboard } from "../lib/clipboard";
 import {
   CategoryBadge,
@@ -342,10 +343,10 @@ export function FindingDetailView({ scanId, findingId, onBack, onReviewUpdated }
             {finding.vuln_subtype && (
               <SubtypeBadge subtype={finding.vuln_subtype} subtypeName={finding.vuln_subtype_name} />
             )}
-            <CategoryBadge category={finding.category} />
+            <CategoryBadge category={finding.category} tool={finding.tool} />
             <ReviewBadge status={finding.review_status} />
             <ExternalStatusBadge status={finding.external_status} />
-            {(finding.category === "sast" || finding.tool === "llm") && (
+            {(finding.category === "sast" || finding.tool === "llm" || finding.tool === "deep_audit") && (
               <VerdictBadge verdict={finding.ai_verdict} />
             )}
             <span className="text-xs text-slate-500">{finding.tool}</span>
@@ -357,7 +358,7 @@ export function FindingDetailView({ scanId, findingId, onBack, onReviewUpdated }
               ))}
             </div>
           )}
-          <h1 className="text-xl font-bold leading-snug">{displayMessage(finding)}</h1>
+          <h1 className="text-xl font-bold leading-snug">{findingTitle(finding)}</h1>
           <p className="text-sm text-slate-500 mt-1 font-mono truncate">
             {shortPath(finding.file_path)}:{finding.line_start}
             <span className="text-slate-600 mx-2">·</span>
@@ -478,7 +479,7 @@ export function FindingDetailView({ scanId, findingId, onBack, onReviewUpdated }
           {finding.ai_reason && (
             <section className="card p-5">
               <h2 className="text-sm font-semibold text-slate-300 mb-2">
-                {finding.category === "sast"
+                {md.reviewer ? "Reviewer 复核意见" : finding.category === "sast"
                   ? md.sast_deep_reviewed
                     ? md.flow_reconstructed
                       ? "AI 数据流追认"
@@ -493,7 +494,8 @@ export function FindingDetailView({ scanId, findingId, onBack, onReviewUpdated }
                       : "LLM 深度分析"}
               </h2>
               <p className="text-sm text-slate-300 whitespace-pre-wrap leading-relaxed">{finding.ai_reason}</p>
-              {finding.ai_confidence != null && (
+              <ReviewerResult info={md.reviewer} confidence={finding.ai_confidence} verdict={finding.ai_verdict} />
+              {!md.reviewer && finding.ai_confidence != null && (finding.tool !== "deep_audit" || md.ai_re_reviewed) && (
                 <p className="text-xs text-slate-500 mt-2">
                   置信度 {(finding.ai_confidence * 100).toFixed(0)}%
                 </p>

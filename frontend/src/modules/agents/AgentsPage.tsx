@@ -1,3 +1,4 @@
+import { TeamTemplates } from "./TeamTemplates";
 import { useState } from "react";
 import { Bot, Pencil, Plus, Trash2 } from "lucide-react";
 import {
@@ -6,9 +7,7 @@ import {
   type AgentDefinition,
   type AgentPayload,
   type DeepAuditFocus,
-  type ScanSummary,
 } from "../../api";
-import { DeepAuditLauncher } from "../../components/DeepAuditPanel";
 import type { PageContext } from "../../app/pageTypes";
 import { useAsyncData } from "../../shared/hooks/useAsyncData";
 import {
@@ -64,11 +63,8 @@ function formatDate(value: string | null): string {
 export function AgentsPage(ctx: PageContext) {
   const list = useAsyncData<AgentDefinition[]>(() => api.listAgents(), [ctx.refreshKey]);
   const caps = useAsyncData<AgentCapabilities>(() => api.getAgentCapabilities(), []);
-  const scans = useAsyncData<ScanSummary[]>(
-    () => api.listScans({ archived: "false" }),
-    [ctx.refreshKey],
-  );
-  const [launchScanId, setLaunchScanId] = useState<number | null>(null);
+  const [reviewer, setReviewer] = useState("");
+  const [reporter, setReporter] = useState("");
   const [plannerSlug, setPlannerSlug] = useState("");
   const [workerSlugs, setWorkerSlugs] = useState<string[]>([]);
   const [launchFocus, setLaunchFocus] = useState<DeepAuditFocus[]>([
@@ -126,7 +122,7 @@ export function AgentsPage(ctx: PageContext) {
       ctx.onDataChanged();
       setMessage({
         tone: "success",
-        text: "Agent 配置已保存。已启用的 Planner 和 Worker 可在「本次审计阵容」中选择。",
+        text: "Agent 配置已保存。已启用的 Planner 和 Worker 可在「阵容模板」中选择。",
       });
     } catch (err) {
       setMessage({ tone: "error", text: `保存失败：${errorText(err)}` });
@@ -168,10 +164,9 @@ export function AgentsPage(ctx: PageContext) {
         }
       />
 
-      <CapabilityNotice title="Deep Audit V1 已接入：单 Worker 执行，不是多 Agent 编排" tone="cyan">
-        已接入 Planner → <strong>1 个通用 Worker</strong> → 代码事实黑板 → 现有 Finding 体系的可选执行模式。
-        启用的 AgentDefinition 只用于调整这个 Worker 的模型、附加提示词与预算上限，<strong>不会增加 Agent 数量</strong>；
-        MCP / Skill 均未授予执行权限。无代码证据不会创建 Finding，候选一律 <MonoMeta>UNREVIEWED / PENDING</MonoMeta>，必须人工确认。
+      <CapabilityNotice title="审计工作流" tone="cyan">
+        {capabilities?.scheduler || "可选 Planner，1–3 个 Worker"}。可选复核和报告角色仅分析已保存的证据索引和摘要，无权调用工具或确认结果。
+        在扫描详情中选择 Skill 时可以绑定 Worker。MCP 未授权。
       </CapabilityNotice>
 
       {message && <InlineMessage tone={message.tone}>{message.text}</InlineMessage>}
@@ -221,29 +216,27 @@ export function AgentsPage(ctx: PageContext) {
       </SectionCard>
 
       <SectionCard
-        title="启动 Deep Audit V1"
-        description="选择扫描任务和本次使用的 Agent。Worker 按擅长方向分工，按顺序执行。"
+        title="Agent 阵容"
+        description="配置并发布可复用的阵容。在新建扫描或扫描详情中选择阵容并启动 AI 审计。"
       >
-        <div className="grid gap-3 md:grid-cols-2">
-          <Field label="扫描任务" hint="仅列出未归档的真实扫描任务。">
-            <select
-              className="input"
-              value={launchScanId ?? ""}
-              onChange={(event) =>
-                setLaunchScanId(event.target.value ? Number(event.target.value) : null)
-              }
-            >
-              <option value="">请选择扫描任务</option>
-              {(scans.data ?? []).map((scan) => (
-                <option key={scan.id} value={scan.id}>
-                  #{scan.id} · {scan.name}
-                </option>
-              ))}
-            </select>
-          </Field>
-        </div>
         <fieldset className="mt-4 grid gap-3 rounded-lg border border-surface-border p-3 md:grid-cols-2">
-          <legend className="px-1 text-sm font-medium">本次审计阵容</legend>
+          <legend className="px-1 text-sm font-medium">阵容模板</legend>
+          <TeamTemplates team={{ planner: chosenPlanner?.slug ?? "", workers: chosenWorkers, reviewer, reporter, focus: launchFocus }}
+            apply={t => {
+              const valid = (slug: string, role: string) => !slug || rows.some(r => r.enabled && r.role === role && r.slug === slug);
+              if (!valid(t.planner, "planner") || !valid(t.reviewer, "reviewer") || !valid(t.reporter, "reporter")
+                  || t.workers.length > 3 || !t.workers.every(w => valid(w, "worker"))) return false;
+              setPlannerSlug(t.planner); setWorkerSlugs(t.workers); setReviewer(t.reviewer);
+              setReporter(t.reporter); setLaunchFocus(t.focus);
+              return true;
+            }} />
+          {(["reviewer", "reporter"] as const).map(role => <Field key={role} label={role === "reviewer" ? "复核建议" : "报告摘要"}>
+            <select className="input" value={role === "reviewer" ? reviewer : reporter}
+              onChange={e => (role === "reviewer" ? setReviewer : setReporter)(e.target.value)}>
+              <option value="">不启用</option>
+              {rows.filter(a => a.enabled && a.role === role).map(a => <option key={a.id} value={a.slug}>{a.name}</option>)}
+            </select>
+          </Field>)}
           <Field label="Planner" hint="使用所选模型和提示词规划。模型不可用时使用内置规则。">
             <select className="input" value={chosenPlanner?.slug ?? ""} onChange={(event) => setPlannerSlug(event.target.value)}>
               <option value="">内置规则 Planner</option>
@@ -265,28 +258,12 @@ export function AgentsPage(ctx: PageContext) {
             {!chosenWorkers.length && <p className="text-xs text-[var(--text-muted)]">当前使用内置通用 Worker</p>}
           </fieldset>
         </fieldset>
-        {launchScanId ? (
-          <div className="mt-4">
-            <DeepAuditLauncher
-              scanId={launchScanId}
-              lineup={{ planner_slug: chosenPlanner?.slug, worker_slugs: chosenWorkers.length ? chosenWorkers : undefined }}
-              focus={launchFocus}
-              onFocusChange={setLaunchFocus}
-              onStarted={(runId) => {
-                setMessage({
-                  tone: "success",
-                  text: `Deep Audit 运行 #${runId} 已启动。可在该扫描任务详情页查看共享事实、代码证据与候选漏洞。`,
-                });
-                ctx.onDataChanged();
-              }}
-            />
-          </div>
-        ) : (
-          <div className="mt-4">
-            <InlineMessage tone="info">先选择一个扫描任务，再预览 Planner 任务或直接启动。</InlineMessage>
-          </div>
-        )}
-        {scans.error && <div className="mt-3"><InlineMessage tone="error">读取扫描任务失败：{scans.error}</InlineMessage></div>}
+        <fieldset className="mt-3 flex flex-wrap gap-3 text-xs">
+          <legend>内置方法的审计方向</legend>
+          {FOCUS_OPTIONS.map(({key,label}) => <label key={key} className="flex gap-1">
+            <input type="checkbox" checked={launchFocus.includes(key)} onChange={e=>setLaunchFocus(e.target.checked ? [...launchFocus,key] : launchFocus.filter(v=>v!==key))} />{label}
+          </label>)}
+        </fieldset>
       </SectionCard>
 
       <SectionCard

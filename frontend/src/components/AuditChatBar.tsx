@@ -29,7 +29,6 @@ const SHORTCUTS: Shortcut[] = [
   { label: "漏洞优先级排序", mode: "prioritize" },
   { label: "可利用性研判（快速）", text: "运行可利用性研判，使用快速模式" },
   { label: "可利用性研判（深度）", text: "运行可利用性研判，使用深度模式" },
-  { label: "LLM 端点审计", text: "运行 LLM 端点驱动深度审计，不预设漏洞类型，先自由发挥。" },
   { label: "只看支付模块补盲越权", text: "只看 payment/pay/order 模块，帮我补盲越权，给出 Top 10 并按优先级排序。" },
   { label: "只看订单流程补盲逻辑", text: "只看 order/checkout/refund 流程，帮我补盲业务流程漏洞（竞态/幂等/绕过），给出 Top 10。" },
 ];
@@ -38,7 +37,7 @@ const ACTION_LABELS: Record<string, string> = {
   fp_audit: "SAST 误报审计",
   sast_deep_audit: "数据流深度研判",
   llm_review: "LLM 复审",
-  llm_audit: "LLM 端点审计",
+  llm_audit: "AI 审计",
   rerun: "清空并重置",
 };
 

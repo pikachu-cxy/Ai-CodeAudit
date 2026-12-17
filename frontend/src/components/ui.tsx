@@ -77,7 +77,7 @@ export const STATUS_LABELS: Record<ScanSummary["status"], string> = {
   cloning: "克隆中",
   scanning: "扫描中",
   analyzing: "AI 误报审计",
-  llm_auditing: "LLM 端点审计",
+  llm_auditing: "AI 审计",
   completed: "已完成",
   failed: "失败",
 };
@@ -172,7 +172,13 @@ export function VerdictBadge({ verdict }: { verdict: AiVerdict }) {
   return <span className={`badge ${VERDICT_COLORS[verdict]}`}>{VERDICT_LABELS[verdict]}</span>;
 }
 
-export function CategoryBadge({ category }: { category: FindingCategory }) {
+export function CategoryBadge({ category, tool }: { category: FindingCategory; tool?: string }) {
+  if (tool === "deep_audit") {
+    return <span className="badge text-[var(--text-llm)]">多 Agent</span>;
+  }
+  if (tool === "llm") {
+    return <span className="badge border border-purple-500/30 bg-purple-500/10 text-[var(--text-llm)]">LLM</span>;
+  }
   return <span className={`badge ${CATEGORY_COLORS[category]}`}>{CATEGORY_LABELS[category]}</span>;
 }
 

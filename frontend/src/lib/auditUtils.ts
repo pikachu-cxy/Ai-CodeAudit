@@ -37,5 +37,6 @@ export function auditStatusLabel(f: Finding): { label: string; tone: string } {
 }
 
 export function findingTitle(f: Finding): string {
-  return displayMessage(f);
+  const title = parseMetadata(f.metadata_json).title;
+  return typeof title === "string" && title.trim() ? title.trim() : displayMessage(f);
 }

@@ -113,6 +113,22 @@ class PlannerInput:
         return out
 
 
+def summarize_progress(tasks: list[dict], history: dict[int, set[int]]) -> dict:
+    """Reporting only. A historical reference alone says nothing about progress."""
+    reused = set()
+    groups: dict[str, list[int]] = {}
+    for task in tasks:
+        refs = history.get(task["id"], set())
+        task["history_count"] = len(refs)
+        reused.update(refs)
+        key = task["status"]
+        if key == "failed":
+            key = task["coverage"] or "exception"
+        groups.setdefault(key, []).append(task["id"])
+    return {"history_count": len(reused), "stalled_ids": groups.get("no_progress", []),
+            "task_groups": groups}
+
+
 def _matches(text: str, keywords: tuple[str, ...]) -> bool:
     hay = str(text or "").lower()
     return any(word in hay for word in keywords)

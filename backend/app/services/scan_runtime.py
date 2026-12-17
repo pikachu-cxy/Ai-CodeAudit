@@ -34,6 +34,10 @@ def check_scan_cancel(scan_id: int) -> None:
         raise ScanCancelled("用户已暂停扫描")
 
 
+def owns_pipeline(scan_id: int) -> bool:
+    return _active_pipelines.get(scan_id) is asyncio.current_task()
+
+
 def is_scan_pipeline_active(scan_id: int) -> bool:
     task = _active_pipelines.get(scan_id)
     return task is not None and not task.done()
@@ -43,17 +47,27 @@ def has_any_active_pipeline() -> bool:
     return any(task is not None and not task.done() for task in _active_pipelines.values())
 
 
-def schedule_scan_pipeline(scan_id: int, coro: Coroutine[Any, Any, None]) -> asyncio.Task:
+def schedule_scan_pipeline(scan_id: int, coro: Coroutine[Any, Any, None], *, owner=None) -> asyncio.Task:
     """Track pipeline tasks so restarts can reclaim zombie SCANNING rows."""
     old = _active_pipelines.get(scan_id)
     if old and not old.done():
-        old.cancel()
+        coro.close()
+        raise ValueError("该扫描已有任务正在执行中")
 
     async def _after_response() -> None:
         # Yield so the HTTP response can flush before heavy scan work begins.
-        await asyncio.sleep(0.05)
         try:
-            await coro
+            if owner:
+                from app.database import async_session
+                from app.services.audit_workflow import supervise
+                from app.services.llm_audit_runtime import request_llm_audit_cancel
+                def stop():
+                    request_llm_audit_cancel(scan_id)
+                    request_scan_cancel(scan_id)
+                await supervise(async_session, owner, coro, stop)
+            else:
+                await asyncio.sleep(0.05)
+                await coro
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -95,32 +109,32 @@ def launch_sast_deep_pipeline(
     scan_id: int,
     finding_ids: list[int] | None = None,
     max_findings: int = 12,
-    force: bool = False,
+    force: bool = False, *, owner=None,
 ) -> asyncio.Task:
     """Start SAST deep audit on the asyncio event loop (same reliability as SAST scan)."""
     from app.services.scan_service import run_sast_deep_pipeline
 
     return schedule_scan_pipeline(
         scan_id,
-        run_sast_deep_pipeline(scan_id, finding_ids, max_findings, force),
+        run_sast_deep_pipeline(scan_id, finding_ids, max_findings, force), owner=owner,
     )
 
 
 def launch_llm_audit_pipeline(
     scan_id: int,
-    categories: list | None = None,
+    categories: list | None = None, *, owner=None,
 ) -> asyncio.Task:
     """Start LLM endpoint audit on the asyncio event loop."""
     from app.services.scan_service import run_llm_audit_pipeline
 
-    return schedule_scan_pipeline(scan_id, run_llm_audit_pipeline(scan_id, categories))
+    return schedule_scan_pipeline(scan_id, run_llm_audit_pipeline(scan_id, categories), owner=owner)
 
 
 async def run_tracked_scan_pipeline(scan_id: int, pipeline) -> None:
     """Run pipeline after the HTTP response (Starlette BackgroundTasks)."""
     old = _active_pipelines.get(scan_id)
     if old and not old.done():
-        old.cancel()
+        raise ValueError("该扫描已有任务正在执行中")
 
     task = asyncio.current_task()
     if task is not None:

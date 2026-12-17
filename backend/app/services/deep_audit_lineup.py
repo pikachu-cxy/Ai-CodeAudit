@@ -86,7 +86,8 @@ def public_config(config: dict) -> dict:
         return {key: value for key, value in role.items() if key != "system_prompt"}
 
     return {
-        **config,
+        **{k: v for k, v in config.items() if k != "skill_methods"},
+        "stages": {role: public_role(spec) for role, spec in config.get("stages", {}).items()},
         "lineup": {
             "planner": public_role(lineup["planner"]) if lineup["planner"] else None,
             "workers": [public_role(role) for role in lineup["workers"]],

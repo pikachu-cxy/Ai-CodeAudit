@@ -29,7 +29,8 @@ export function Modal({
         if (event.target === event.currentTarget) onClose();
       }}
     >
-      <div className={`card flex max-h-[88vh] w-full ${width} flex-col shadow-2xl`}>
+      <div role="dialog" aria-modal="true" aria-label={title}
+        className={`card flex max-h-[88vh] w-full ${width} flex-col shadow-2xl`}>
         <header className="flex shrink-0 items-start justify-between gap-3 border-b border-surface-border px-4 py-3">
           <div className="min-w-0">
             <h2 className="text-sm font-medium">{title}</h2>

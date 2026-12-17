@@ -1,3 +1,5 @@
+import { AuditFields } from "./AuditConfiguration";
+import type { AuditOptions, ScanSummary } from "../api";
 import { useEffect, useState } from "react";
 import { api, ApiError, type DuplicateGitUrlDetail, type ProjectSummary } from "../api";
 import { SCAN_LANGUAGE_OPTIONS } from "../lib/scanLanguages";
@@ -259,6 +261,18 @@ export function NewScanPanel({ onCreated, projectId: fixedProjectId, projectHint
       ? (typeof selectedProjectId === "number" ? selectedProjectId : fixedProjectId ?? null)
       : null;
 
+  const [ai, setAi] = useState<AuditOptions>({});
+  const [configReady, setConfigReady] = useState(false);
+  const [startNow, setStartNow] = useState(false);
+  const [createdId, setCreatedId] = useState<number>();
+  const created = async (scan: ScanSummary) => {
+    if (startNow && scan.status === "pending") {
+      try { await api.startScan(scan.id); }
+      catch(e) { setCreatedId(scan.id); setError("任务已创建，启动失败：" + String(e)); return; }
+    }
+    onCreated(scan.id);
+  };
+
   const toggleScanLanguage = (id: string) => {
     setScanLanguages((prev) =>
       prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
@@ -283,9 +297,9 @@ export function NewScanPanel({ onCreated, projectId: fixedProjectId, projectHint
     try {
       const langs = mode === "new" && scanLanguages.length ? scanLanguages : undefined;
       const scan = targetProjectId
-        ? await api.uploadProjectScan(targetProjectId, file, uploadName || undefined)
-        : await api.uploadScan(file, uploadName || undefined, undefined, langs);
-      onCreated(scan.id);
+        ? await api.uploadProjectScan(targetProjectId, file, uploadName || undefined, ai)
+        : await api.uploadScan(file, uploadName || undefined, undefined, langs, ai);
+      await created(scan);
     } catch (e) {
       if (e instanceof ApiError && e.status === 409 && e.detail && typeof e.detail === "object") {
         const detail = e.detail as DuplicateGitUrlDetail;
@@ -333,6 +347,7 @@ export function NewScanPanel({ onCreated, projectId: fixedProjectId, projectHint
       const scan = targetProjectId
         ? await api.gitlabProjectScan(targetProjectId, {
             name: gitlab.name || undefined,
+            ai_audit: ai,
             project_url: gitlab.project_url.trim() || undefined,
             branch: gitlab.branch || undefined,
             access_token: gitlab.access_token.trim() || undefined,
@@ -341,6 +356,7 @@ export function NewScanPanel({ onCreated, projectId: fixedProjectId, projectHint
           })
         : await api.gitlabScan({
             name: gitlab.name || undefined,
+            ai_audit: ai,
             project_url: gitlab.project_url.trim(),
             branch: gitlab.branch || undefined,
             access_token: gitlab.access_token.trim() || undefined,
@@ -348,7 +364,7 @@ export function NewScanPanel({ onCreated, projectId: fixedProjectId, projectHint
             report_severities: reportSeverities,
             scan_languages: langs,
           });
-      onCreated(scan.id);
+      await created(scan);
     } catch (e) {
       if (e instanceof ApiError && e.status === 409 && e.detail && typeof e.detail === "object") {
         const detail = e.detail as DuplicateGitUrlDetail;
@@ -485,6 +501,12 @@ export function NewScanPanel({ onCreated, projectId: fixedProjectId, projectHint
         </div>
       )}
 
+      <fieldset disabled={loading}>
+        <h3 className="mb-3 text-sm font-semibold">AI 审计</h3>
+        <AuditFields key={targetProjectId ?? "new"} projectId={targetProjectId} value={ai} change={setAi} ready={setConfigReady} />
+        <label className="mt-3 flex items-center gap-2 text-sm"><input type="checkbox" checked={startNow} onChange={e=>setStartNow(e.target.checked)} />创建后立即开始 SAST 扫描</label>
+      </fieldset>
+      {createdId && <button type="button" className="btn-action" onClick={()=>onCreated(createdId)}>打开已创建的扫描 #{createdId}</button>}
       {tab === "upload" ? (
         <div className="space-y-4">
           <div>
@@ -516,8 +538,8 @@ export function NewScanPanel({ onCreated, projectId: fixedProjectId, projectHint
               />
             </div>
           </div>
-          <button className="btn-primary w-full" onClick={submitUpload} disabled={loading}>
-            {loading ? "提交中..." : mode === "append" ? "追加扫描版本" : "创建任务"}
+          <button className="btn-primary w-full" onClick={submitUpload} disabled={loading || !configReady || !!createdId}>
+            {loading ? "提交中..." : startNow ? "创建并开始扫描" : mode === "append" ? "追加扫描版本" : "创建任务"}
           </button>
         </div>
       ) : (
@@ -615,8 +637,8 @@ export function NewScanPanel({ onCreated, projectId: fixedProjectId, projectHint
               只把勾选的严重级别写进邮件报告；不勾选则发送全量报告。
             </p>
           </div>
-          <button className="btn-primary w-full" onClick={submitGitlab} disabled={loading}>
-            {loading ? "克隆中..." : mode === "append" ? "追加扫描版本" : "创建任务"}
+          <button className="btn-primary w-full" onClick={submitGitlab} disabled={loading || !configReady || !!createdId}>
+            {loading ? "克隆中..." : startNow ? "创建并开始扫描" : mode === "append" ? "追加扫描版本" : "创建任务"}
           </button>
         </div>
       )}

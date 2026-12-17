@@ -11,14 +11,14 @@ import asyncio
 import json
 import logging
 from pathlib import Path
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.services import asset_graph_service as assets
+from app.services import asset_graph_service as assets, audit_workflow as workflow, audit_advisory
 from app.database import async_session
 from app.models import (
     AgentDefinition, AuditFact, AuditRun, AuditRunStatus, AuditTask, AuditTaskStatus,
@@ -26,7 +26,8 @@ from app.models import (
 )
 from app.services import blackboard_service as bb
 from app.services.deep_audit_budget import (
-    BudgetExceeded, BudgetLedger, BudgetPolicy, RoleBudgetExceeded,
+    get_fee_settings,
+    BudgetExceeded, BudgetLedger, BudgetPolicy, RoleBudgetExceeded, TaskBudgetExceeded,
 )
 from app.services.deep_audit_guards import ReadOnlyRepository, RepositoryChanged, ToolPolicyError, relative_path
 from app.services.deep_audit_lineup import RoleConfig, assign_workers, builtin_worker, freeze_role, resolve_lineup
@@ -34,7 +35,7 @@ from app.services.deep_audit_model_planner import generate_plan
 from app.services.deep_audit_planner import AuditScope, PlannerInput
 from app.services.deep_audit_worker import log_event, run_worker_task
 from app.services.endpoint_discovery_service import list_endpoints_summary
-from app.services.llm_provider import is_llm_configured
+from app.services.llm_provider import is_llm_configured, resolve_model
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +57,13 @@ class DeepAuditStartOptions:
     max_tasks: int | None = None
     planner_slug: str | None = None
     worker_slugs: list[str] | None = None
+    audit_config: dict | None = None
+    plan_id: str | None = None
+    reviewer_slug: str | None = None
+    reporter_slug: str | None = None
+    audit_skills: list[dict] = field(default_factory=list)
+    skill_profile: str = "balanced"
+    skill_budget: dict | None = None
 
 
 def request_cancel(run_id: int) -> None:
@@ -84,17 +92,17 @@ def _loads(value: str | None, fallback: Any) -> Any:
         return fallback
 
 
-def _project_root(scan: ScanTask) -> Path:
+def _project_root(scan: ScanTask, *, automatic=False) -> Path:
     root = Path(scan.project_path).resolve()
     managed_roots = (settings.repos_dir.resolve(), settings.uploads_dir.resolve())
     if not any(parent in root.parents for parent in managed_roots) or not root.is_dir():
         raise ToolPolicyError("扫描源码必须位于平台管理的仓库或上传目录")
-    if scan.status not in (ScanStatus.COMPLETED, ScanStatus.FAILED):
-        raise ValueError("扫描尚未结束，暂不能启动 Deep Audit")
+    if not automatic and scan.status not in (ScanStatus.PENDING, ScanStatus.COMPLETED, ScanStatus.FAILED):
+        raise ValueError("扫描正在执行，请等待完成后再启动 AI 审计")
     return root
 
 
-async def _repository(scan: ScanTask, scope: AuditScope, ledger: BudgetLedger, check=None) -> ReadOnlyRepository:
+async def _repository(scan: ScanTask, scope: AuditScope, ledger: BudgetLedger, check=None, *, automatic=False) -> ReadOnlyRepository:
     def checkpoint():
         ledger.check_time()
         if check:
@@ -102,7 +110,7 @@ async def _repository(scan: ScanTask, scope: AuditScope, ledger: BudgetLedger, c
 
     return await asyncio.wait_for(
         asyncio.to_thread(
-            ReadOnlyRepository, _project_root(scan), ledger.policy,
+            ReadOnlyRepository, _project_root(scan, automatic=automatic), ledger.policy,
             prefixes=scope.path_prefixes, check=checkpoint,
         ),
         timeout=ledger.remaining_seconds(),
@@ -135,7 +143,7 @@ async def _sast_context(db: AsyncSession, scan_id: int) -> list[dict]:
         select(Finding)
         .where(
             Finding.scan_id == scan_id, Finding.category == FindingCategory.SAST,
-            Finding.tool != "deep_audit",
+            Finding.tool.notin_(["deep_audit", "llm"]),
         )
         .order_by(Finding.id.desc())
         .limit(60)
@@ -177,18 +185,47 @@ async def _previous_context(db: AsyncSession, scan_id: int, current_run_id: int,
                    if _loads(usage, {}).get('coverage') in ('covered', 'deterministic_verified')}
 
 
+def configured_policy(policy, options):
+    limits = getattr(options, "skill_budget", None) or {}
+    return replace(policy, max_llm_rounds=min(policy.max_llm_rounds, limits.get("max_iterations", policy.max_llm_rounds)),
+                   max_seconds=min(policy.max_seconds, limits.get("timeout_seconds", policy.max_seconds)))
+
+
 async def start_deep_audit(db: AsyncSession, options: DeepAuditStartOptions) -> AuditRun:
     """Validate inputs, create the run row, and schedule execution in background."""
     scan = await db.get(ScanTask, options.scan_id)
     if scan is None:
         raise ValueError(f"扫描不存在: {options.scan_id}")
+    if scan.scan_kind == "retest":
+        raise ValueError("复测仅支持核实历史结果")
+    automatic = (options.audit_config or {}).get("trigger") == "automatic"
+    if not automatic and scan.status in (ScanStatus.SCANNING, ScanStatus.CLONING, ScanStatus.LLM_AUDITING, ScanStatus.ANALYZING):
+        raise ValueError(workflow.CONFLICT)
     planner_row, worker_rows = await resolve_lineup(db, options.planner_slug, options.worker_slugs, options.agent_slug)
     policy = await BudgetPolicy.for_new_run(db)
+    policy = configured_policy(policy, options)
     if options.agent_slug:
         policy = policy.constrained_by(worker_rows[0])
     planner = freeze_role(planner_row, policy) if planner_row else None
     workers = [freeze_role(row, policy) for row in worker_rows] or [builtin_worker(policy)]
     use_llm = is_llm_configured()
+    if options.audit_skills:
+        if not use_llm:
+            raise ValueError("Skill 审计需要先配置 LLM API Key")
+        bindings = {}
+        workers = []
+        for index, skill in enumerate(options.audit_skills):
+            role = freeze_role(worker_rows[index % len(worker_rows)], policy) if worker_rows else None
+            key = f"skill-{index}"
+            bindings[key] = role.slug if role else key
+            workers.append(RoleConfig(
+                slug=key, model_task=role.model_task if role else "agent",
+                model_override=role.model_override if role else resolve_model("agent"),
+                system_prompt=role.system_prompt if role else "", specialties=[],
+                policy=role.policy if role else policy.to_dict()))
+        if len(workers) > policy.max_tasks:
+            raise ValueError("所选 Skill 数量超过当前任务预算")
+    stages = await audit_advisory.resolve_stages(db, options, policy, use_llm)
     scope = AuditScope(
         focus=tuple(options.focus),
         path_prefixes=tuple(relative_path(path) for path in options.path_prefixes),
@@ -197,13 +234,23 @@ async def start_deep_audit(db: AsyncSession, options: DeepAuditStartOptions) -> 
     ledger = BudgetLedger(policy)
     await db.commit()
     try:
-        repo = await _repository(scan, scope, ledger)
+        repo = await _repository(scan, scope, ledger, automatic=automatic)
     except (TimeoutError, BudgetExceeded) as exc:
         raise ToolPolicyError("建立只读源码清单超时") from exc
-    concurrency = min(len(workers), max(1, min(2, settings.deep_audit_task_concurrency)))
+    concurrency = min(len(set(bindings.values())) if options.audit_skills else len(workers), max(1, min(2, settings.deep_audit_task_concurrency)))
+    if options.plan_id:
+        if options.audit_skills:
+            raise ValueError("Skill 模式不接受普通计划")
+        preview = await workflow.read_plan(db, options.plan_id, scan.id, repo.revision,
+            workflow.signature(scope, planner, workers, policy, use_llm, stages))
+        ledger = BudgetLedger.restore(policy, preview["usage"])
+    fees = await get_fee_settings(db)
     config_snapshot = {
+        "fees": fees.model_dump() if fees else {"mode": "unlimited"},
+        "audit_config": options.audit_config,
+        "limit_task_share": True, "workflow_version": 3, "plan_id": options.plan_id, "stages": stages,
         "mode": "deep_audit_v1",
-        "planner": "agent_llm" if planner else "deterministic_v1",
+        "planner": "uploaded_skill" if options.audit_skills else "agent_llm" if planner else "deterministic_v1",
         "worker_count": len(workers),
         "parallel_workers": concurrency == 2,
         "task_concurrency_limit": concurrency,
@@ -216,6 +263,11 @@ async def start_deep_audit(db: AsyncSession, options: DeepAuditStartOptions) -> 
         "mcp_tools_granted": False,
         "skills_granted": False,
     }
+    if options.audit_skills:
+        config_snapshot.update(mode="skill_audit", skills_granted=True, bindings=bindings,
+            skill_methods={f"skill-{i}": item["instructions"] for i, item in enumerate(options.audit_skills)}, profile=options.skill_profile,
+            skills=[{key: skill[key] for key in ("id", "version", "name", "sha256", "manifest")}
+                    for skill in options.audit_skills])
     async with _dispatch_lock:
         active_ids = [run_id for run_id in _active_runs if is_active(run_id)]
         if active_ids and await db.scalar(
@@ -227,16 +279,18 @@ async def start_deep_audit(db: AsyncSession, options: DeepAuditStartOptions) -> 
         except (TimeoutError, BudgetExceeded) as exc:
             raise ToolPolicyError("建立资产图超时") from exc
         config_snapshot["asset_graph_id"] = graph.id
+        owner = await workflow.claim(db, scan.id, config_snapshot["mode"], from_pipeline=automatic)
         run = await bb.create_run(
             db, options.scan_id,
             config_snapshot=config_snapshot,
             scope=scope.to_dict(),
-            agent_slug=workers[0].slug,
+            agent_slug="skill-audit" if options.audit_skills else workers[0].slug,
             agent_definition_id=worker_rows[0].id if worker_rows else None,
-            revision=repo.revision,
+            revision=repo.revision, lease_owner=owner,
         )
         await bb.update_run(db, run, budget_usage=ledger.snapshot())
-        coro = execute_run(run.id, use_llm=use_llm, repo=repo)
+        coro = workflow.supervise(async_session, owner,
+            execute_run(run.id, use_llm=use_llm, repo=repo), lambda: request_cancel(run.id))
         task = asyncio.create_task(coro, name=f"deep-audit-run-{run.id}")
         _active_runs[run.id] = task
 
@@ -286,6 +340,7 @@ async def _execute_run_inner(run_id: int, *, use_llm: bool = False, repo: ReadOn
             )
             return
         config = _loads(run.config_snapshot, {})
+        automatic = (config.get("audit_config") or {}).get("trigger") == "automatic"
         lineup = config.get("lineup")
         legacy_agent = None
         planner = None
@@ -318,7 +373,7 @@ async def _execute_run_inner(run_id: int, *, use_llm: bool = False, repo: ReadOn
         check()
         if repo is None:
             await db.commit()
-            repo = await _repository(scan, scope, ledger, check)
+            repo = await _repository(scan, scope, ledger, check, automatic=automatic)
         if repo.revision != run.repository_revision:
             raise ToolPolicyError("扫描源码版本已变化，请启动新的 Deep Audit 运行")
         await bb.update_run(db, run, status=AuditRunStatus.PLANNING.value)
@@ -357,11 +412,35 @@ async def _execute_run_inner(run_id: int, *, use_llm: bool = False, repo: ReadOn
                 await bb.update_run(db, run, budget_usage=ledger.snapshot())
 
             await db.commit()
-            specs, planning = await generate_plan(
-                planner_input, _relative_files(repo), ledger, planner, use_llm, check, persist_planner_usage,
-            )
+            if config.get("plan_id"):
+                from app.models import AuditPlan
+                saved = await db.get(AuditPlan, config["plan_id"])
+                if not saved or saved.scan_id != run.scan_id or saved.revision != repo.revision:
+                    raise ToolPolicyError("已保存计划失效，请重新预览")
+                specs, planning = saved.payload["tasks"], saved.payload["planning"]
+            elif config.get("mode") == "skill_audit":
+                specs = []
+                for index, skill in enumerate(config["skills"]):
+                    identity = f"{skill['id']}@{skill['version']}:{skill['sha256']}"
+                    specs.append({
+                        "task_type": "business_logic", "agent_id": f"skill-{index}",
+                        "goal": f"按 {skill['name']} 的完整方法调查项目，并通过只读工具追踪相关入口。"
+                                "记录具体文件和行号、攻击条件、已有防护及修复建议。",
+                        "priority": 5, "status": "pending",
+                        "fingerprint": bb.compute_task_fingerprint("skill", identity, repo.revision, identity),
+                        "scope": {"skill": skill, "profile": config["profile"], "binding": config.get("bindings", {}).get(f"skill-{index}"), "skill_tools": skill["manifest"]["tools"],
+                                  "path_prefixes": list(scope.path_prefixes), "revision": repo.revision,
+                                  "entrypoint_hints": endpoints[:20],
+                                  "source_files": list(_relative_files(repo))[:100]},
+                    })
+                planning = {"source": "uploaded_skill", "model": workers["skill-0"].model_override}
+            else:
+                specs, planning = await generate_plan(
+                    planner_input, _relative_files(repo), ledger, planner, use_llm, check, persist_planner_usage,
+                )
             check()
-            specs = assign_workers(specs, list(workers.values()), run.agent_slug)
+            if not config.get("plan_id") and config.get("mode") != "skill_audit":
+                specs = assign_workers(specs, list(workers.values()), run.agent_slug)
             if graph:
                 assets.bind_tasks(graph, specs)
             tasks = await bb.upsert_tasks(db, run, specs, config_snapshot={**config, "planner_result": planning})
@@ -374,16 +453,18 @@ async def _execute_run_inner(run_id: int, *, use_llm: bool = False, repo: ReadOn
         await bb.update_run(db, run, status=AuditRunStatus.RUNNING.value)
 
         concurrency = min(2, max(1, int(config.get("task_concurrency_limit", 1))))
-        remaining = [(task.id, task.agent_id) for task in tasks
-                     if task.status not in (AuditTaskStatus.SKIPPED.value, AuditTaskStatus.COMPLETED.value)]
-        role_failures = False
+        unfinished = [t for t in tasks if t.status not in (AuditTaskStatus.SKIPPED.value, AuditTaskStatus.COMPLETED.value)]
+        remaining = [(t.id, t.agent_id) for t in unfinished if not bb.task_blocked(t)]
+        limit_share = bool(config.get("limit_task_share")) and sum(
+            task.status != AuditTaskStatus.SKIPPED.value for task in tasks) > 1
+        role_failures = len(remaining) < len(unfinished)
         source_changed = False
         first_batch = True
         while remaining and run_id not in _cancel_requested and not ledger.exhausted_dimension:
             ledger.check_time()
             if not first_batch:
                 await db.commit()
-                current = await _repository(scan, scope, ledger, check)
+                current = await _repository(scan, scope, ledger, check, automatic=automatic)
                 if current.revision != run.repository_revision:
                     source_changed = True
                     break
@@ -391,9 +472,9 @@ async def _execute_run_inner(run_id: int, *, use_llm: bool = False, repo: ReadOn
             batch = []
             selected = set()
             for item in tuple(remaining):
-                if item[1] not in selected:
+                if config.get("bindings", {}).get(item[1], item[1]) not in selected:
                     batch.append(item)
-                    selected.add(item[1])
+                    selected.add(config.get("bindings", {}).get(item[1], item[1]))
                     remaining.remove(item)
                 if len(batch) == concurrency:
                     break
@@ -406,7 +487,7 @@ async def _execute_run_inner(run_id: int, *, use_llm: bool = False, repo: ReadOn
             async with asyncio.TaskGroup() as group:
                 jobs = [group.create_task(execute_audit_task(
                     run_id, task_id, repo, ledger,
-                    workers.get(agent_id) or legacy_agent, use_llm, digest, cutoff, stop_batch,
+                    workers.get(agent_id) or legacy_agent, use_llm, digest, cutoff, stop_batch, limit_share,
                 )) for task_id, agent_id in batch]
             results = [job.result() for job in jobs]
             role_failures |= "failed" in results
@@ -414,6 +495,13 @@ async def _execute_run_inner(run_id: int, *, use_llm: bool = False, repo: ReadOn
             if source_changed:
                 break
 
+        completed = await db.scalar(select(func.count(AuditTask.id)).where(
+            AuditTask.run_id == run_id, AuditTask.status == AuditTaskStatus.COMPLETED.value))
+        if config.get("stages") and completed and not source_changed and run_id not in _cancel_requested:
+            advisory = await audit_advisory.summarize(db, run, config["stages"], ledger, check)
+            latest = _loads(run.config_snapshot, {})
+            run.config_snapshot = bb._dumps({**latest, "advisory": advisory})
+            role_failures |= any(advisory[key]["status"] == "failed" for key in config["stages"])
         exhausted = ledger.exhausted_dimension
         if run_id in _cancel_requested:
             final_status = AuditRunStatus.CANCELLED.value
@@ -421,12 +509,11 @@ async def _execute_run_inner(run_id: int, *, use_llm: bool = False, repo: ReadOn
         elif source_changed:
             final_status = AuditRunStatus.FAILED.value
             message = "扫描源码版本已变化，请启动新的 Deep Audit 运行"
-        elif exhausted:
-            final_status = AuditRunStatus.FAILED.value
-            message = f"预算维度 {exhausted} 耗尽，已保存事实与证据保留"
-        elif role_failures:
-            final_status = AuditRunStatus.FAILED.value
-            message = "部分任务未有效完成；其他任务结果已保存"
+        elif completed and (exhausted or role_failures):
+            final_status = AuditRunStatus.PARTIAL.value
+            message = "部分任务或复核阶段未完成，已保存结果" + (f"（{exhausted} 预算耗尽）" if exhausted else "")
+        elif exhausted or role_failures:
+            final_status, message = await _incomplete_result(db, run, exhausted)
         else:
             final_status = AuditRunStatus.COMPLETED.value
             message = None
@@ -441,10 +528,19 @@ async def _execute_run_inner(run_id: int, *, use_llm: bool = False, repo: ReadOn
         )
 
 
+async def _incomplete_result(db, run, exhausted):
+    counts = await bb.saved_code_counts(db, run)
+    reason = f"预算已耗尽（{exhausted}）" if exhausted else "没有任务正常完成"
+    if counts:
+        return (AuditRunStatus.PARTIAL.value,
+                f"{reason}。{len(counts)} 项任务保存了 {sum(counts.values())} 条代码证据，尚未形成完整结论。")
+    return AuditRunStatus.FAILED.value, f"{reason}。没有保存可归属到本次任务的代码证据。"
+
+
 async def execute_audit_task(
     run_id: int, task_id: int, repo: ReadOnlyRepository, ledger: BudgetLedger,
     worker: RoleConfig | AgentDefinition | None, use_llm: bool, digest: str, cutoff: int,
-    stop_batch: asyncio.Event,
+    stop_batch: asyncio.Event, limit_share: bool = False,
 ) -> str:
     """Each task owns its session. Writes are short and serialized within this run."""
     def check():
@@ -458,9 +554,14 @@ async def execute_audit_task(
         if run is None or task is None:
             return "failed"
         policy = BudgetPolicy(**worker.policy) if isinstance(worker, RoleConfig) else ledger.policy
-        handle = ledger.handle(f"worker:{task.agent_id}", policy)
+        binding = _loads(task.scope_json, {}).get("binding") or task.agent_id
+        handle = ledger.handle(f"worker:{binding}", policy)
         status = AuditTaskStatus.FAILED.value
         previous = _loads(task.budget_usage, {})
+        if limit_share:
+            handle.limit_task({} if previous.get("policy") else previous)
+        stop = {}
+        outcome = None
         coverage, summary, result = "exception", "", "failed"
         try:
             async with ledger.write_lock:
@@ -472,15 +573,22 @@ async def execute_audit_task(
                 shared_digest=digest, visible_through=cutoff,
             )
             coverage, summary = outcome.coverage, outcome.summary()
-            if coverage in {"covered", "deterministic_verified", "deterministic_uncovered"}:
+            if coverage in {"covered", "partial", "deterministic_verified", "deterministic_uncovered"}:
                 status, result = AuditTaskStatus.COMPLETED.value, "completed"
         except DeepAuditCancelled:
             status, coverage, summary, result = AuditTaskStatus.PENDING.value, "cancelled", "已取消，已保存证据可恢复", "cancelled"
         except RepositoryChanged as exc:
             stop_batch.set()
             coverage, summary, result = "source_changed", str(exc), "source_changed"
-        except (RoleBudgetExceeded, BudgetExceeded) as exc:
-            coverage, summary = "budget_exhausted", str(exc)
+        except BudgetExceeded as exc:
+            scope = "单项" if isinstance(exc, TaskBudgetExceeded) else "角色" if isinstance(exc, RoleBudgetExceeded) else "运行"
+            label = {"llm_rounds":"模型轮次", "total_tokens":"Token", "seconds":"时间", "tool_calls":"工具调用"}.get(exc.dimension, exc.dimension)
+            coverage = "budget_exhausted"
+            summary = f"{scope}{label}预算不足（上限 {exc.limit:g}）"
+            stop = {"scope": scope, "dimension": exc.dimension, "limit": exc.limit}
+            if exc.required:
+                stop.update(required=exc.required, remaining=max(0, exc.limit - exc.used))
+                summary += f"，剩余 {stop['remaining']}，下次调用预计至少需要 {exc.required} Token"
         except Exception as exc:
             logger.warning("Deep Audit task failed run=%s task=%s: %s", run_id, task_id, type(exc).__name__)
             coverage, summary = "exception", f"任务异常：{type(exc).__name__}"
@@ -491,14 +599,44 @@ async def execute_audit_task(
         async with ledger.write_lock:
             if run_id in _cancel_requested:
                 status, coverage, summary, result = AuditTaskStatus.PENDING.value, "cancelled", "已取消，已保存证据可恢复", "cancelled"
-            usage = {key: (previous.get(key) or 0) + value for key, value in handle.usage.items()
-                     if not previous.get("policy")}
-            if previous.get("policy"):
-                usage = dict(handle.usage)
+            usage = dict(handle.usage)
+            if not limit_share and not previous.get("policy"):
+                usage = {key: (previous.get(key) or 0) + value for key, value in usage.items()}
+            if outcome and outcome.progress_log:
+                usage["progress_log"] = outcome.progress_log
+            if status == AuditTaskStatus.FAILED.value and not stop:
+                reason = (outcome.stop_reason or " ".join(outcome.notes)) if outcome else summary
+                usage["worker_stop_reason"] = reason or "任务结束时未形成有效结论"
+            if stop and coverage == "budget_exhausted":
+                usage["stop"] = stop
             await bb.update_task(db, task, status=status, result_summary=summary,
                                  budget_usage={**usage, "coverage": coverage})
             await bb.update_run(db, run, budget_usage=ledger.snapshot())
         return result
+
+
+def resume_blocker(run, tasks) -> str | None:
+    """Read-only check shared by the UI and the resume endpoint, including old runs."""
+    usage = _loads(run.budget_usage, {})
+    policy = usage.get("policy") or _loads(run.config_snapshot, {}).get("policy") or {}
+    remaining = [t for t in tasks if t.status not in ("completed", "skipped")]
+    blocked = remaining and all(bb.task_blocked(t) for t in remaining)
+    reserved = sum((usage.get("reserved_tokens") or {}).values())
+    tokens = (usage.get("total_tokens") or 0) + reserved
+    limit = policy.get("max_total_tokens")
+    for key, used, name in (("total_tokens", tokens, "Token"), ("llm_rounds", usage.get("llm_rounds"), "模型轮次"),
+                            ("seconds", usage.get("elapsed_seconds"), "时间"), ("tool_calls", usage.get("tool_calls"), "工具调用")):
+        maximum = policy.get("max_" + key)
+        if usage.get("exhausted_dimension") == key or (maximum and (used or 0) >= maximum):
+            return f"{name}预算不足，恢复不会重置额度。已有记录已保留。"
+    if blocked and any(_loads(t.budget_usage, {}).get("coverage") != "budget_exhausted" for t in remaining):
+        return "剩余任务已触发执行限制，恢复不会重置限制。已有结果已保留。"
+    if blocked or usage.get("exhausted_dimension"):
+        detail = f"本次运行剩余 {max(0,limit-tokens):,} Token。" if limit else ""
+        return f"预算受限，恢复不会重置额度。{detail}请查看任务明细。"
+    if tasks and not remaining:
+        return "没有可恢复的调查任务。"
+    return None
 
 
 async def resume_run(run_id: int, *, use_llm: bool | None = None) -> AuditRun | None:
@@ -515,6 +653,15 @@ async def resume_run(run_id: int, *, use_llm: bool | None = None) -> AuditRun | 
                 select(AuditRun.id).where(AuditRun.id.in_(active_ids), AuditRun.scan_id == current.scan_id).limit(1)
             ):
                 raise ValueError("该扫描已有 Deep Audit 运行正在执行中")
+            if current.status == AuditRunStatus.COMPLETED.value:
+                return None
+            scan = await db.get(ScanTask, current.scan_id)
+            if not scan or scan.status in (ScanStatus.SCANNING, ScanStatus.CLONING, ScanStatus.LLM_AUDITING, ScanStatus.ANALYZING):
+                raise ValueError(workflow.CONFLICT)
+            reason = resume_blocker(current, await bb.list_tasks(db, run_id))
+            if reason:
+                raise ValueError(reason)
+            owner = await workflow.claim(db, current.scan_id, _loads(current.config_snapshot, {}).get("mode", "deep_audit_v1"), run_id)
             run = await bb.resume_run(db, run_id)
             if run is None:
                 return None
@@ -522,7 +669,7 @@ async def resume_run(run_id: int, *, use_llm: bool | None = None) -> AuditRun | 
                 _loads(run.config_snapshot, {}).get("llm_configured")
             )
         task = asyncio.create_task(
-            execute_run(run_id, use_llm=effective_llm), name=f"deep-audit-run-{run_id}"
+            workflow.supervise(async_session, owner, execute_run(run_id, use_llm=effective_llm), lambda: request_cancel(run_id)), name=f"deep-audit-run-{run_id}"
         )
         _active_runs[run_id] = task
 
@@ -538,14 +685,15 @@ async def resume_run(run_id: int, *, use_llm: bool | None = None) -> AuditRun | 
 async def plan_preview(
     db: AsyncSession, scan_id: int, scope: AuditScope, *,
     planner_slug: str | None = None, worker_slugs: list[str] | None = None,
-    agent_slug: str | None = None,
+    agent_slug: str | None = None, options=None,
 ) -> dict:
-    """Planner-only dry run (no execution, no writes) for the UI."""
+    """Persist a preview without starting workers."""
     scan = await db.get(ScanTask, scan_id)
     if scan is None:
         raise ValueError(f"扫描不存在: {scan_id}")
     planner_row, worker_rows = await resolve_lineup(db, planner_slug, worker_slugs, agent_slug)
     policy = await BudgetPolicy.for_new_run(db)
+    policy = configured_policy(policy, options)
     if agent_slug:
         policy = policy.constrained_by(worker_rows[0])
     planner = freeze_role(planner_row, policy) if planner_row else None
@@ -571,10 +719,15 @@ async def plan_preview(
     specs, planning = await generate_plan(
         data, _relative_files(repo), ledger, planner, is_llm_configured(), ledger.check_time,
     )
+    assigned = assign_workers(specs, workers, workers[0].slug)
+    stages = await audit_advisory.resolve_stages(db, options, policy, is_llm_configured())
+    digest = workflow.signature(preview_scope, planner, workers, policy, is_llm_configured(), stages)
+    plan_id = await workflow.save_plan(db, scan_id, repo.revision, digest, assigned, planning, ledger.snapshot())
     return {
+        "plan_id": plan_id,
         "scan_id": scan_id,
         "revision": repo.revision,
         "scope": preview_scope.to_dict(),
-        "tasks": assign_workers(specs, workers, workers[0].slug),
+        "tasks": assigned,
         "planner_result": planning,
     }

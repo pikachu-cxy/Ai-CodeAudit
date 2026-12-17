@@ -29,7 +29,7 @@ import {
 import { copyTextToClipboard } from "../lib/clipboard";
 import { FindingClassificationFilter } from "./FindingClassificationFilter";
 import { LlmAuditJournalPanel } from "./LlmAuditJournalPanel";
-import { SkillAuditDialog, SkillAuditHistory } from "./AuditSkills";
+import { AuditDialog } from "./AuditConfiguration";
 import { SastDeepProgressPanel, type SastDeepJob } from "./SastDeepProgressPanel";
 import { AgentPanel } from "./AgentPanel";
 import { AssetGraphPanel, type GraphDestination } from "./DeepAuditGraphs";
@@ -89,7 +89,7 @@ const PHASE_LABELS: Record<string, string> = {
   scan: "扫描",
   persist: "入库",
   llm_fp: "LLM误报审计",
-  llm: "LLM深度审计",
+  llm: "AI 审计",
   done: "完成",
   error: "错误",
 };
@@ -161,7 +161,8 @@ export function ScanDetailView({
   const [starting, setStarting] = useState(false);
   const [startNotice, setStartNotice] = useState<string | null>(null);
   const [llmAuditNotice, setLlmAuditNotice] = useState<string | null>(null);
-  const [skillDialogOpen, setSkillDialogOpen] = useState(false);
+  const [auditDialogOpen, setAuditDialogOpen] = useState(false);
+  const [auditRefresh, setAuditRefresh] = useState(0);
   const [llmJournal, setLlmJournal] = useState<LlmAuditJournalEntry[]>([]);
   const [rerunning, setRerunning] = useState(false);
   const [reviewingId, setReviewingId] = useState<number | null>(null);
@@ -739,7 +740,7 @@ export function ScanDetailView({
       setLlmAuditNotice(
         verifyOnly
           ? "已改为核实上次 LLM 发现是否修复，不会重新发现新漏洞。"
-          : "LLM 端点审计已启动：业务理解 → 预调查 → 自主验证（LLM 自行决定何时结束）。"
+          : "AI 审计已启动：业务理解 → 预调查 → 自主验证（LLM 自行决定何时结束）。"
       );
       await load();
       await loadJournal();
@@ -761,7 +762,7 @@ export function ScanDetailView({
       // Optimistic feedback so users immediately see pause-in-progress.
       if (scan?.status === "llm_auditing") {
         setScan((prev) =>
-          prev ? { ...prev, progress_message: "正在暂停 LLM 端点审计…" } : prev
+          prev ? { ...prev, progress_message: "正在暂停 AI 审计…" } : prev
         );
       }
       setNotice(r.message);
@@ -1100,7 +1101,7 @@ export function ScanDetailView({
   const isRunning = !["completed", "failed", "pending"].includes(scan.status);
   const isPausing = scanPausing || llmPausing;
   const showDeepAudit = isDeepAuditUi(scan, sastDeepJob);
-  // LLM 端点审计可先于 SAST；结束后状态为 completed，仍应能单独启动 SAST。
+  // AI 审计可先于 SAST；结束后状态为 completed，仍应能单独启动 SAST。
   const hasSastRun =
     Boolean(scan.scanner_summary && scan.scanner_summary !== "[]") ||
     (stats?.by_category?.sast ?? 0) > 0;
@@ -1145,9 +1146,10 @@ export function ScanDetailView({
 
   return (
     <div className="flex flex-1 min-h-0 h-full">
-      {skillDialogOpen && <SkillAuditDialog scanId={scanId} projectId={scan.project_id} onClose={() => setSkillDialogOpen(false)} onStarted={async () => {
-        setLlmAuditNotice("深度审计已启动，可在运行记录查看实际进度与覆盖范围。");
-        setLlmJournal([]); await load(); await loadJournal();
+      {auditDialogOpen && <AuditDialog scanId={scanId} projectId={scan.project_id} close={() => setAuditDialogOpen(false)} started={id => {
+        setAuditDialogOpen(false); setGraphTab("audit"); setGraphTarget({runId:id}); setAuditRefresh(v => v + 1);
+        setLlmAuditNotice("AI 审计 #" + id + " 已启动，可在审计记录中查看进度。");
+        void load();
       }} />}
       <div className="flex-1 flex flex-col min-w-0 min-h-0">
         <div
@@ -1268,27 +1270,27 @@ export function ScanDetailView({
               {rerunning ? "重置中…" : "清空并重置"}
             </ToolbarButton>
             <ToolbarButton
-              onClick={() => setExploitabilityModeOpen(true)}
-              disabled={analyzing || sastDeepAuditing || isRunning}
-              running={analyzing || sastDeepAuditing || showDeepAudit}
+              onClick={() => { setFpNotice(null); setExploitabilityModeOpen(true); }}
+              disabled={analyzing || sastDeepAuditing || llmReviewing || isRunning}
+              running={analyzing || sastDeepAuditing || llmReviewing || showDeepAudit}
             >
-              {analyzing || sastDeepAuditing || showDeepAudit
+              {analyzing || sastDeepAuditing || llmReviewing || showDeepAudit
                 ? "研判中…"
                 : selectedFindingIds.size > 0
                   ? `漏洞研判（已选 ${selectedFindingIds.size}）`
                   : "漏洞研判"}
             </ToolbarButton>
             <ToolbarButton
-              onClick={() => scan.scan_kind === "retest" ? void runLlmAudit() : setSkillDialogOpen(true)}
+              onClick={() => scan.scan_kind === "retest" ? void runLlmAudit() : setAuditDialogOpen(true)}
               disabled={isRunning}
               running={false}
               title={
                 scan.scan_kind === "retest"
                   ? "复测任务只会核实上次 LLM 发现是否已修复，不会重新发现新漏洞"
-                  : "选择 Skill 和执行风格开展深度审计"
+                  : "选择本次审计使用的阵容和方法，预览或执行计划"
               }
             >
-              {scan.scan_kind === "retest" ? "核实上次 LLM 漏洞" : "深度审计"}
+              {scan.scan_kind === "retest" ? "核实上次 LLM 漏洞" : "AI 审计"}
             </ToolbarButton>
             <ToolbarButton
               onClick={projectLinkActive ? copyProjectLink : createProjectLink}
@@ -1345,7 +1347,6 @@ export function ScanDetailView({
             <div className="audit-panel p-3 text-sm text-cyan-200/90">{whitelistNotice}</div>
           )}
 
-          <SkillAuditHistory scanId={scanId} running={scan.status === "llm_auditing"} />
           {llmAuditNotice && (
             <div
               className={`audit-panel p-3 text-sm ${
@@ -1453,11 +1454,11 @@ export function ScanDetailView({
 
           <div className="space-y-3">
             <div role="tablist" aria-label="扫描调查" className="flex gap-2">
-              <button role="tab" aria-selected={graphTab === "audit"} className={graphTab === "audit" ? "filter-chip filter-chip-active" : "filter-chip"} onClick={() => setGraphTab("audit")}>Deep Audit</button>
+              <button role="tab" aria-selected={graphTab === "audit"} className={graphTab === "audit" ? "filter-chip filter-chip-active" : "filter-chip"} onClick={() => setGraphTab("audit")}>AI 审计记录</button>
               <button role="tab" aria-selected={graphTab === "asset"} className={graphTab === "asset" ? "filter-chip filter-chip-active" : "filter-chip"} onClick={() => setGraphTab("asset")}>资产图</button>
             </div>
             {graphTab === "audit"
-              ? <DeepAuditPanel key={scan.id} scanId={scan.id} destination={graphTarget} onFindingsChanged={() => void load()}
+              ? <DeepAuditPanel key={scan.id + "-" + auditRefresh + "-" + scan.status} scanId={scan.id} destination={graphTarget} onFindingsChanged={() => void load()}
                   onAsset={target => { setGraphTarget(target); setGraphTab("asset"); }} />
               : <AssetGraphPanel key={scan.id} scanId={scan.id} destination={graphTarget}
                   onTask={target => { setGraphTarget(target); setGraphTab("audit"); }} />}
@@ -1485,8 +1486,8 @@ export function ScanDetailView({
               <p className="text-sm text-slate-400 mt-1">
                 {isPending
                   ? scan.progress_message ||
-                    "请点击「开始 SAST 扫描」运行 Semgrep/CodeQL 等静态分析；LLM 端点审计需单独点击工具栏按钮。"
-                  : "已完成 LLM 端点审计或其他步骤，但还没跑过 Semgrep/CodeQL。可直接点「开始 SAST 扫描」，不会清空已有 LLM 发现；「清空并重置」才会整单清空。"}
+                    "请点击「开始 SAST 扫描」运行 Semgrep/CodeQL 等静态分析；AI 审计按扫描配置自动执行，也可点击工具栏中的「AI 审计」。"
+                  : "已完成 AI 审计或其他步骤，但还没跑过 Semgrep/CodeQL。可直接点「开始 SAST 扫描」，不会清空已有 LLM 发现；「清空并重置」才会整单清空。"}
               </p>
             </div>
           </div>
@@ -1547,7 +1548,7 @@ export function ScanDetailView({
 
       {scan.status === "llm_auditing" && llmFindingCount(stats?.by_category) === 0 && (
         <div className="card p-3 text-xs text-cyan-200/90 border border-cyan-500/25 bg-cyan-500/5">
-          LLM 端点审计进行中，发现会在审计完成后写入「LLM发现漏洞」标签页；下方日志可查看实时进度。
+          AI 审计进行中，请在审计记录里查看任务、证据和耗用情况。
         </div>
       )}
 
@@ -2113,11 +2114,11 @@ export function ScanDetailView({
           {scanCoverage.llm_audit && (
             <details className="rounded-lg border border-surface-border/60 bg-black/20 px-3 py-2">
               <summary className="text-[10px] text-slate-400 cursor-pointer select-none">
-                LLM 深度审计（关注重点）
+                历史端点审计覆盖
               </summary>
               <div className="mt-2">
                 <p className="text-[10px] text-slate-600 mb-2">
-                  与「设置 → LLM 深度审计 → 审计风格与关注重点」一致。「已审计」表示端点驱动审计已覆盖该类型，不等于发现漏洞。
+                  当前任务请查看「AI 审计记录」。「已审计」表示端点驱动审计已覆盖该类型，不等于发现漏洞。
                 </p>
                 <div className="flex items-center gap-2 mb-2 text-[10px] text-slate-500">
                   <span>
@@ -2177,16 +2178,17 @@ export function ScanDetailView({
                 <h3 className="text-base font-semibold text-white">漏洞研判</h3>
                 <p className="text-sm text-slate-500 mt-1">
                   {selectedFindingIds.size > 0
-                    ? `可对已勾选的 ${selectedFindingIds.size} 条漏洞做快速/深度研判，也可直接做 LLM 发现复核`
-                    : "可先勾选漏洞做定向研判，或直接运行 LLM 发现复核"}
+                    ? `已勾选 ${selectedFindingIds.size} 条。快速和深度模式只处理勾选项，整批复核独立执行。`
+                    : "勾选发现后可定向研判，也可直接整批复核 AI 发现。"}
                 </p>
               </div>
-              <button type="button" className="btn-ghost text-sm" onClick={() => setExploitabilityModeOpen(false)}>
+              <button type="button" className="btn-ghost text-sm shrink-0 whitespace-nowrap" onClick={() => setExploitabilityModeOpen(false)}>
                 取消
               </button>
             </div>
 
             <div className="p-5 space-y-3">
+              {fpNotice && <p role="status" className="text-sm break-words">{fpNotice}</p>}
               {selectedFindingIds.size === 0 ? (
                 <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 space-y-2">
                   <p className="text-sm text-amber-100">尚未勾选漏洞</p>
@@ -2216,7 +2218,7 @@ export function ScanDetailView({
 
               <button
                 type="button"
-                disabled={selectedFindingIds.size === 0}
+                disabled={llmReviewing || selectedFindingIds.size === 0}
                 className="w-full text-left rounded-xl border border-surface-border bg-black/20 hover:bg-white/[0.04] px-4 py-3 transition-colors disabled:opacity-40 disabled:pointer-events-none"
                 onClick={() => runExploitabilityAudit("fast")}
               >
@@ -2227,13 +2229,13 @@ export function ScanDetailView({
                   </span>
                 </div>
                 <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-                  对已选漏洞做快速真假筛选，适合先筛掉明显误报
+                  快速筛选 SAST 误报。LLM 和多 Agent 发现交给 Reviewer 复核。
                 </p>
               </button>
 
               <button
                 type="button"
-                disabled={selectedFindingIds.size === 0}
+                disabled={llmReviewing || selectedFindingIds.size === 0}
                 className="w-full text-left rounded-xl border border-surface-border bg-black/20 hover:bg-white/[0.04] px-4 py-3 transition-colors disabled:opacity-40 disabled:pointer-events-none"
                 onClick={() => runExploitabilityAudit("deep")}
               >
@@ -2244,7 +2246,7 @@ export function ScanDetailView({
                   </span>
                 </div>
                 <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-                  对已选 SAST 与 LLM 发现做深入分析；无工具数据流时会反向追认，条数少更快
+                  Semgrep 和 CodeQL 做数据流研判。AI 发现与快速模式使用同一 Reviewer。
                 </p>
               </button>
 
@@ -2256,14 +2258,14 @@ export function ScanDetailView({
               >
                 <div className="flex items-center justify-between gap-3">
                   <p className="text-sm font-medium text-slate-100">
-                    {llmReviewing ? "复核中…" : "LLM 发现复核"}
+                    {llmReviewing ? "复核中…" : "AI 发现复核"}
                   </p>
                   <span className="badge bg-purple-500/10 text-purple-200 border border-purple-500/25 text-[10px]">
                     整批
                   </span>
                 </div>
                 <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-                  不依赖勾选，统一复核当前扫描里的 LLM 发现，适合批量纠正已有判断
+                  忽略勾选，由 Reviewer 复核当前扫描的 LLM 和多 Agent 发现，每批最多 50 条。已人工复核的 AI 发现会跳过。
                 </p>
               </button>
             </div>

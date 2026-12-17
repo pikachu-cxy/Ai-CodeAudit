@@ -119,7 +119,7 @@ async def create_run(
     scope: dict,
     agent_slug: str,
     agent_definition_id: int | None,
-    revision: str,
+    revision: str, lease_owner: str | None = None,
 ) -> AuditRun:
     scan = await db.get(ScanTask, scan_id)
     if scan is None:
@@ -136,6 +136,13 @@ async def create_run(
         started_at=utcnow(),
     )
     db.add(row)
+    if lease_owner:
+        from app.models import AuditLease
+        await db.flush()
+        lease = await db.get(AuditLease, scan_id)
+        if not lease or lease.owner != lease_owner:
+            raise ValueError("审计任务租约失效")
+        lease.run_id = row.id
     await db.commit()
     return row
 
@@ -172,6 +179,13 @@ async def update_run(
     return run
 
 
+def task_blocked(task: AuditTask) -> bool:
+    """A resume preserves the same task budget and stop conditions."""
+    return _loads(task.budget_usage, {}).get("coverage") in {
+        "budget_exhausted", "duplicate_call", "no_progress", "tool_failures", "history_limit",
+    }
+
+
 async def resume_run(db: AsyncSession, run_id: int) -> AuditRun | None:
     """Re-open an interrupted run; already saved facts/tasks are never deleted."""
     run = await db.get(AuditRun, run_id)
@@ -184,7 +198,7 @@ async def resume_run(db: AsyncSession, run_id: int) -> AuditRun | None:
         await db.execute(select(AuditTask).where(AuditTask.run_id == run_id))
     ).scalars().all()
     for task in tasks:
-        if task.status in (AuditTaskStatus.RUNNING.value, AuditTaskStatus.FAILED.value):
+        if not task_blocked(task) and task.status in (AuditTaskStatus.RUNNING.value, AuditTaskStatus.FAILED.value):
             task.status = AuditTaskStatus.PENDING.value
             task.finished_at = None
     await db.commit()
@@ -428,19 +442,20 @@ async def list_facts(
     *,
     fact_type: str | None = None,
     limit: int = 100,
+    after_id: int = 0,
 ) -> list[dict]:
-    """Cross-Worker read of shared facts, including their evidence rows."""
-    stmt = select(AuditFact).where(AuditFact.run_id == run_id)
+    """Read a bounded page in id order, with one batch for its evidence."""
+    stmt = select(AuditFact).where(AuditFact.run_id == run_id, AuditFact.id > after_id)
     if fact_type:
         stmt = stmt.where(AuditFact.fact_type == fact_type)
-    rows = (
-        await db.execute(stmt.order_by(AuditFact.id.asc()).limit(max(1, min(limit, 500))))
-    ).scalars().all()
-    out: list[dict] = []
-    for row in rows:
-        ev = await evidence_for_fact(db, row.id)
-        out.append(serialize_fact(row, ev))
-    return out
+    rows = (await db.scalars(stmt.order_by(AuditFact.id).limit(max(1, min(limit, 500))))).all()
+    if not rows:
+        return []
+    evidence = {row.id: [] for row in rows}
+    for item in await db.scalars(select(AuditEvidence).where(
+            AuditEvidence.fact_id.in_(list(evidence))).order_by(AuditEvidence.id)):
+        evidence[item.fact_id].append(item)
+    return [serialize_fact(row, evidence[row.id]) for row in rows]
 
 
 def serialize_fact(row: AuditFact, evidence: list[AuditEvidence] | None = None) -> dict:
@@ -553,11 +568,14 @@ async def link_candidate_finding(
     ):
         return None
 
+    task = await db.get(AuditTask, fact.task_id) if fact.task_id else None
+    skill = _loads(task.scope_json, {}).get("skill") if task else None
+    tool = "llm" if skill else "deep_audit"
     matching = (
         await db.execute(
             select(Finding).where(
                 Finding.scan_id == scan_id,
-                Finding.tool == "deep_audit",
+                Finding.tool == tool,
                 Finding.rule_id == rule_id,
                 Finding.file_path == file_path,
                 Finding.line_start == line_start,
@@ -577,11 +595,15 @@ async def link_candidate_finding(
     metadata = {
         "deep_audit_run_id": run_id,
         "audit_fact_id": fact.id,
+        "title": redact_text(str(candidate.get("title") or "").strip())[:300],
         "audit_evidence_ids": [item.id for item in evidence],
         "repository_revision": run.repository_revision,
         "candidate": True,
         "source": "deep_audit_v1",
     }
+    if skill:
+        metadata["source"] = "skill_audit"
+        metadata["skill"] = {key: skill[key] for key in ("id", "version", "name", "sha256")}
     snippet = redact_text(str(candidate.get("code_snippet") or ""))[:2000] or None
     finding = Finding(
         scan_id=scan_id,
@@ -593,11 +615,11 @@ async def link_candidate_finding(
         line_end=line_end,
         code_snippet=snippet,
         metadata_json=_dumps(metadata),
-        tool="deep_audit",
+        tool=tool,
         category=_category(candidate.get("category"), candidate.get("task_type")),
         ai_verdict=AiVerdict.PENDING,
-        ai_confidence=float(fact.confidence or 0.0),
-        ai_reason="Deep Audit V1 候选：已有代码证据，待人工复核",
+        ai_confidence=None,
+        ai_reason="Skill 审计候选：已有代码证据，待人工复核" if skill else "Deep Audit V1 候选：已有代码证据，待人工复核",
         review_status=ReviewStatus.UNREVIEWED,
     )
     db.add(finding)
@@ -641,7 +663,10 @@ async def confirm_finding(
 ) -> Finding | None:
     """Human review: mark a Deep Audit candidate as confirmed, evidence required."""
     finding = await db.get(Finding, finding_id)
-    if finding is None or finding.scan_id != run.scan_id or finding.tool != "deep_audit":
+    if finding is None or finding.scan_id != run.scan_id:
+        return None
+    is_skill = finding.tool == "llm" and _loads(finding.metadata_json, {}).get("source") == "skill_audit"
+    if finding.tool != "deep_audit" and not is_skill:
         return None
     if not await has_finding_evidence(db, finding, run_id=run.id):
         return None
@@ -653,12 +678,31 @@ async def confirm_finding(
     )
 
 
+async def saved_code_counts(db: AsyncSession, run: AuditRun) -> dict[int, int]:
+    """Count persisted code slices by task, excluding logs and unrelated revisions."""
+    if not run.repository_revision:
+        return {}
+    rows = await db.execute(
+        select(AuditFact.task_id, func.count(AuditEvidence.id))
+        .join(AuditEvidence, AuditEvidence.fact_id == AuditFact.id)
+        .join(AuditTask, AuditTask.id == AuditFact.task_id)
+        .where(AuditFact.run_id == run.id, AuditTask.run_id == run.id,
+               AuditEvidence.repository_revision == run.repository_revision,
+               AuditEvidence.evidence_type == "code_slice", AuditEvidence.content_hash != "",
+               AuditEvidence.file_path != "", AuditEvidence.line_start > 0,
+               AuditEvidence.line_end >= AuditEvidence.line_start)
+        .group_by(AuditFact.task_id)
+    )
+    return dict(rows.all())
+
+
 async def run_summary(db: AsyncSession, run_id: int) -> dict | None:
     """Single aggregate payload for the minimal frontend panel."""
     run = await db.get(AuditRun, run_id)
     if run is None:
         return None
     tasks = await list_tasks(db, run_id)
+    saved = await saved_code_counts(db, run)
     facts = await list_facts(db, run_id, limit=200)
     active = [t for t in tasks if t.status == AuditTaskStatus.RUNNING.value]
     running = active[0] if active else None
@@ -688,7 +732,15 @@ async def run_summary(db: AsyncSession, run_id: int) -> dict | None:
     current_agent = running.agent_id if running else run.agent_slug or "deep-audit-worker"
     if run.status == AuditRunStatus.PLANNING.value:
         current_agent = planner["slug"] if planner else "deterministic_v1"
-    return {
+    # Historical runs already stored unique references, but no per-round reasons.
+    refs = {t.id: set(_loads(t.scope_json, {}).get("fact_refs", [])) for t in tasks}
+    ids = set().union(*refs.values())
+    historical = set(await db.scalars(
+        select(AuditFact.id).join(AuditRun, AuditRun.id == AuditFact.run_id)
+        .where(AuditRun.scan_id == run.scan_id, AuditRun.id < run.id,
+               AuditRun.repository_revision == run.repository_revision, AuditFact.id.in_(ids))
+    )) if ids else set()
+    summary = {
         "run": {
             "id": run.id, "scan_id": run.scan_id, "status": run.status,
             "repository_revision": run.repository_revision,
@@ -703,6 +755,13 @@ async def run_summary(db: AsyncSession, run_id: int) -> dict | None:
         "active_tasks": [{"id": task.id, "agent_id": task.agent_id, "task_type": task.task_type,
                           "goal": task.goal, "status": task.status} for task in active],
         "task_concurrency_limit": config.get("task_concurrency_limit", 1),
+        "coverage_summary": {
+            "planned": len(tasks),
+            "completed": sum(t.status == "completed" for t in tasks),
+            "skipped": sum(t.status == "skipped" for t in tasks),
+            "incomplete": [t.id for t in tasks if t.status not in ("completed", "skipped")],
+            "limited": [t.id for t in tasks if _loads(t.budget_usage, {}).get("coverage") not in ("covered", "deterministic_verified")],
+        },
         "current_task": (
             {"id": running.id, "task_type": running.task_type, "goal": running.goal,
              "status": running.status, "priority": running.priority}
@@ -712,6 +771,7 @@ async def run_summary(db: AsyncSession, run_id: int) -> dict | None:
             {
                 "id": t.id, "agent_id": t.agent_id, "task_type": t.task_type,
                 "goal": t.goal, "status": t.status, "priority": t.priority,
+                "saved_code_count": saved.get(t.id, 0),
                 "result_summary": t.result_summary,
                 "budget_usage": _loads(t.budget_usage, {}),
                 "coverage": _loads(t.budget_usage, {}).get("coverage", "legacy" if t.status == "completed" else "uncovered"),
@@ -728,6 +788,10 @@ async def run_summary(db: AsyncSession, run_id: int) -> dict | None:
         "candidates": candidate_facts[-20:],
         "confirmed_findings": confirmed,
     }
+    from app.services.deep_audit_planner import summarize_progress
+    summary["planner_summary"] = summarize_progress(
+        summary["tasks"], {key: values & historical for key, values in refs.items()})
+    return summary
 
 
 def now_utc() -> datetime:

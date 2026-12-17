@@ -1,5 +1,6 @@
 import type { Finding, ReviewStatus } from "../api";
-import { displayMessage, shortPath } from "../lib/findingUtils";
+import { findingTitle } from "../lib/auditUtils";
+import { shortPath } from "../lib/findingUtils";
 import {
   CategoryBadge,
   OwaspBadge,
@@ -66,11 +67,11 @@ export function FindingListTable({ findings, onOpen, onReview, reviewingId }: Pr
                     <span className="md:hidden">
                       <OwaspBadge owaspId={f.owasp_id} owaspName={f.owasp_name} compact />
                     </span>
-                    <CategoryBadge category={f.category} />
+                    <CategoryBadge category={f.category} tool={f.tool} />
                     <span className="text-[10px] text-slate-600">{f.tool}</span>
                   </div>
                   <p className="font-medium text-slate-200 group-hover:text-accent transition-colors line-clamp-2">
-                    {displayMessage(f)}
+                    {findingTitle(f)}
                   </p>
                   <p className="text-xs text-slate-500 font-mono mt-1 lg:hidden">
                     {shortPath(f.file_path)}:{f.line_start}
@@ -87,7 +88,7 @@ export function FindingListTable({ findings, onOpen, onReview, reviewingId }: Pr
                 <ReviewBadge status={f.review_status} />
               </td>
               <td className="px-4 py-3 align-top hidden xl:table-cell">
-                {f.category === "sast" || f.tool === "llm" ? (
+                {f.category === "sast" || f.tool === "llm" || f.tool === "deep_audit" ? (
                   <VerdictBadge verdict={f.ai_verdict} />
                 ) : (
                   <span className="text-xs text-slate-600">—</span>

@@ -12,6 +12,9 @@
   --bg-raised: #1a2332;
   --bg-muted: rgb(0 0 0 / 0.3);
   --text-primary: #f1f5f9;
+  --text-danger: #fca5a5;
+  --text-warning: #fbbf24;
+  --text-llm: #c084fc;
   --text-secondary: #94a3b8;
   --text-muted: #64748b;
   --text-faint: #475569;
@@ -35,6 +38,9 @@
   --bg-raised: #f8fafc;
   --bg-muted: #f1f5f9;
   --text-primary: #0f172a;
+  --text-danger: #b91c1c;
+  --text-warning: #b45309;
+  --text-llm: #7e22ce;
   --text-secondary: #475569;
   --text-muted: #64748b;
   --text-faint: #94a3b8;
@@ -423,3 +429,5 @@ body {
   --conversation-action: #f4f4f4;
   --conversation-action-text: #191919;
 }
+
+:fullscreen > .audit-canvas { max-height: calc(100dvh - 90px); }

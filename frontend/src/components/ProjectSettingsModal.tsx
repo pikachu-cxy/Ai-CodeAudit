@@ -1,3 +1,4 @@
+import { ProjectAuditDefaults } from "./AuditConfiguration";
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { api, ApiError, type ProjectSummary, type ScanSummary } from "../api";
@@ -77,7 +78,7 @@ export function ProjectSettingsModal({ open, scan, project, onClose, onSaved }: 
   return createPortal(
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60" onClick={onClose}>
       <div
-        className="audit-panel w-full max-w-md p-6 space-y-4 max-h-[90vh] overflow-y-auto"
+        className="audit-panel w-full max-w-2xl p-6 space-y-4 max-h-[90vh] overflow-y-auto"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between">
@@ -199,6 +200,7 @@ export function ProjectSettingsModal({ open, scan, project, onClose, onSaved }: 
           <p>创建: <span className="text-slate-400">{created}</span></p>
         </div>
 
+        {scan.project_id && <ProjectAuditDefaults key={scan.project_id} projectId={scan.project_id}/>}
         {error && <p className="text-sm text-red-400">{error}</p>}
 
         <div className="flex justify-end gap-2 pt-1">
@@ -206,7 +208,7 @@ export function ProjectSettingsModal({ open, scan, project, onClose, onSaved }: 
             取消
           </button>
           <button type="button" className="btn-primary" onClick={handleSave} disabled={saving}>
-            {saving ? "保存中…" : "保存"}
+            {saving ? "保存中…" : "保存项目信息"}
           </button>
         </div>
       </div>

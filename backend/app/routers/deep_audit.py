@@ -1,7 +1,6 @@
 """Deep Audit V1 HTTP contract.
 
-This is an OPT-IN execution mode. It does not change the existing scan / LLM
-audit / chat / review / report routes. All blackboard writes go through
+Compatibility routes and run history for the shared AI audit engine. All blackboard writes go through
 ``blackboard_service``; the executor only ever sees a ``ReadOnlyRepository``.
 
 Routes::
@@ -31,13 +30,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.database import get_db
 from app.dependencies.auth import require_admin, require_auth
-from app.models import AuditRun, ScanEvent, ScanTask, dt_iso
+from app.models import AuditRun, Finding, ScanEvent, ScanTask, dt_iso
 from app.services import asset_graph_service as assets, audit_graph_service as audit_graph
 from app.services import blackboard_service as bb
 from app.services import deep_audit_service as svc
-from app.services.deep_audit_budget import BudgetExceeded, BudgetLedger, BudgetPolicy, DeepAuditBudgetSettings, save_deep_audit_budget
+from app.services.deep_audit_budget import BudgetExceeded, BudgetLedger, BudgetPolicy, BudgetForm, get_fee_settings, save_deep_audit_budget, system_defaults, DEFAULT_AUDIT_ROUNDS
 from app.services.deep_audit_guards import ALLOWED_TOOLS, ToolPolicyError, relative_path
 from app.services.deep_audit_lineup import public_config
+from app.services import audit_workflow as workflow
 from app.services.deep_audit_planner import FOCUS_KEYS, FOCUS_LABELS, AuditScope
 from app.services.llm_provider import is_llm_configured
 
@@ -57,6 +57,9 @@ class DeepAuditScopeIn(BaseModel):
 
 
 class DeepAuditStartIn(DeepAuditScopeIn):
+    plan_id: str | None = Field(default=None, pattern="^[0-9a-f]{32}$")
+    reviewer_slug: str | None = Field(default=None, min_length=2, max_length=64)
+    reporter_slug: str | None = Field(default=None, min_length=2, max_length=64)
     agent_slug: str | None = Field(default=None, max_length=64)
     planner_slug: str | None = Field(default=None, min_length=2, max_length=64)
     worker_slugs: list[Annotated[str, Field(min_length=2, max_length=64)]] | None = Field(
@@ -115,17 +118,19 @@ def _service_error(exc: ValueError) -> HTTPException:
     return HTTPException(status.HTTP_400_BAD_REQUEST, message)
 
 
-@router.get("/deep-audit/settings", response_model=DeepAuditBudgetSettings, dependencies=[Depends(require_admin)])
-async def get_deep_audit_settings(db: AsyncSession = Depends(get_db)) -> DeepAuditBudgetSettings:
-    return (await BudgetPolicy.for_new_run(db)).configurable_limits()
+@router.get("/deep-audit/settings", response_model=BudgetForm, response_model_exclude_none=True, dependencies=[Depends(require_admin)])
+async def get_deep_audit_settings(db: AsyncSession = Depends(get_db), include_defaults: bool = False) -> BudgetForm:
+    limits = (await BudgetPolicy.for_new_run(db)).configurable_limits()
+    return BudgetForm(**limits.model_dump(), fees=await get_fee_settings(db),
+                      default_rounds=(await system_defaults(db)).get("rounds", DEFAULT_AUDIT_ROUNDS if include_defaults else None))
 
 
-@router.put("/deep-audit/settings", response_model=DeepAuditBudgetSettings, dependencies=[Depends(require_admin)])
+@router.put("/deep-audit/settings", response_model=BudgetForm, response_model_exclude_none=True, dependencies=[Depends(require_admin)])
 async def update_deep_audit_settings(
-    body: DeepAuditBudgetSettings, db: AsyncSession = Depends(get_db),
-) -> DeepAuditBudgetSettings:
+    body: BudgetForm, db: AsyncSession = Depends(get_db),
+) -> BudgetForm:
     await save_deep_audit_budget(db, body)
-    return body
+    return await get_deep_audit_settings(db)
 
 
 @router.get("/deep-audit/capabilities")
@@ -168,7 +173,7 @@ async def plan_preview(
     try:
         return await svc.plan_preview(
             db, scan_id, _clean_scope(body), planner_slug=body.planner_slug,
-            worker_slugs=body.worker_slugs, agent_slug=body.agent_slug,
+            worker_slugs=body.worker_slugs, agent_slug=body.agent_slug, options=body,
         )
     except (ToolPolicyError, BudgetExceeded) as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
@@ -189,12 +194,13 @@ async def start_run(
             db,
             svc.DeepAuditStartOptions(
                 scan_id=scan_id,
+                plan_id=body.plan_id, reviewer_slug=body.reviewer_slug, reporter_slug=body.reporter_slug,
                 agent_slug=body.agent_slug,
                 planner_slug=body.planner_slug,
                 worker_slugs=body.worker_slugs,
                 focus=list(scope.focus),
                 path_prefixes=list(scope.path_prefixes),
-                max_tasks=body.max_tasks,
+                max_tasks=scope.max_tasks if body.plan_id else body.max_tasks,
             ),
         )
     except ToolPolicyError as exc:
@@ -215,7 +221,8 @@ async def list_runs(
     if await db.get(ScanTask, scan_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "扫描不存在")
     rows = await bb.list_runs(db, scan_id, limit=limit)
-    return {"runs": [_run_out(row) for row in rows]}
+    live = await workflow.live_ids(db, scan_id)
+    return {"runs": [{**_run_out(row), "is_active": row.id in live or svc.is_active(row.id)} for row in rows]}
 
 
 async def _require_run(db: AsyncSession, run_id: int) -> AuditRun:
@@ -231,8 +238,11 @@ async def run_summary(run_id: int, db: AsyncSession = Depends(get_db)) -> dict:
     summary = await bb.run_summary(db, run_id)
     if summary is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "运行摘要不可用")
-    summary["run"] = {**summary["run"], "is_active": svc.is_active(run_id)}
-    if not svc.is_active(run_id):
+    active = svc.is_active(run_id) or run_id in await workflow.live_ids(db, run.scan_id)
+    summary["run"] = {**summary["run"], "is_active": active}
+    if not active:
+        if run.status != "completed":
+            summary["resume_blocker"] = svc.resume_blocker(run, await bb.list_tasks(db, run_id))
         summary["active_tasks"] = []
         summary["current_task"] = None
     summary["scan_id"] = run.scan_id
@@ -318,37 +328,48 @@ async def run_facts(
     run_id: int,
     fact_type: str | None = Query(default=None, max_length=32),
     limit: int = Query(default=100, ge=1, le=500),
+    after_id: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """Cross-Worker shared facts with their code evidence."""
-    await _require_run(db, run_id)
-    facts = await bb.list_facts(db, run_id, fact_type=fact_type, limit=limit)
-    return {"facts": facts, "count": len(facts)}
+    run = await _require_run(db, run_id)
+    facts = await bb.list_facts(db, run_id, fact_type=fact_type, limit=limit, after_id=after_id)
+    ids = {f["finding_id"] for f in facts if f["finding_id"]}
+    if ids:
+        reviews = {row.id: {"status": row.review_status.value, "severity": row.severity.value,
+                            "rule": row.rule_id, "file": row.file_path, "line": row.line_start,
+                            "reviewer": _loads(row.metadata_json, {}).get("reviewer"),
+                            "ai_confidence": row.ai_confidence, "ai_verdict": row.ai_verdict.value}
+                   for row in await db.execute(select(
+                       Finding.id, Finding.review_status, Finding.severity, Finding.rule_id,
+                       Finding.file_path, Finding.line_start, Finding.metadata_json,
+                       Finding.ai_confidence, Finding.ai_verdict
+                   ).where(Finding.id.in_(ids), Finding.scan_id == run.scan_id))}
+        for fact in facts:
+            fact["review"] = reviews.get(fact["finding_id"])
+    return {"facts": facts, "count": len(facts), "next_id": facts[-1]["id"] if len(facts) == limit else None}
 
 
 @router.get("/deep-audit/runs/{run_id}/events")
 async def run_events(
     run_id: int,
+    before_id: int | None = Query(default=None, gt=0),
     limit: int = Query(default=120, ge=1, le=500),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """Redacted tool/Planner/Worker journal (ScanEvent phase=deep_audit)."""
     run = await _require_run(db, run_id)
-    rows = (
-        await db.execute(
-            select(ScanEvent)
-            .where(ScanEvent.scan_id == run.scan_id, ScanEvent.phase == DEEP_AUDIT_PHASE)
-            .order_by(ScanEvent.id.desc())
-            .limit(limit)
-        )
-    ).scalars().all()
+    stmt = select(ScanEvent).where(ScanEvent.scan_id == run.scan_id, ScanEvent.phase == DEEP_AUDIT_PHASE)
+    if before_id is not None:
+        stmt = stmt.where(ScanEvent.id < before_id)
+    rows = (await db.scalars(stmt.order_by(ScanEvent.id.desc()).limit(limit + 1))).all()
+    more = len(rows) > limit
+    rows = rows[:limit]
     events: list[dict] = []
     for row in rows:
         payload = _loads(row.message, {"message": row.message})
-        if isinstance(payload, dict):
-            owner = payload.get("run_id")
-            if owner is not None and str(owner) != str(run_id):
-                continue
+        if not isinstance(payload, dict) or str(payload.get("run_id")) != str(run_id):
+            continue
         events.append(
             {
                 "id": row.id,
@@ -358,14 +379,15 @@ async def run_events(
                 "created_at": dt_iso(row.created_at),
             }
         )
-    return {"events": events, "count": len(events)}
+    return {"events": events, "count": len(events), "next_id": rows[-1].id if more else None}
 
 
 @router.post("/deep-audit/runs/{run_id}/cancel")
 async def cancel_run(run_id: int, db: AsyncSession = Depends(get_db)) -> dict:
     run = await _require_run(db, run_id)
+    active = await workflow.signal(db, run_id)
     svc.request_cancel(run_id)
-    return {"ok": True, "run_id": run_id, "active": svc.is_active(run_id), "status": run.status}
+    return {"ok": True, "run_id": run_id, "active": active or svc.is_active(run_id), "status": run.status}
 
 
 @router.post("/deep-audit/runs/{run_id}/resume")

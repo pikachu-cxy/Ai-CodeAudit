@@ -232,15 +232,25 @@ async def explain_llm_no_findings(session: AsyncSession, scan_id: int) -> dict:
     llm_triggered = any(e.phase in ("llm", "llm_audit") for e in event_rows)
 
     llm_fp_enabled = bool(settings.llm_enabled)
-    llm_endpoint_enabled = bool(settings.llm_code_audit_enabled)
+    from app.services import audit_configuration as cfg
+    from app.models import AuditRun
+    llm_endpoint_enabled = (await cfg.resolve(session, scan.project_id, scan))["effective"]["auto"]
+    last = await session.scalar(select(AuditRun).where(AuditRun.scan_id == scan_id)
+                                .order_by(AuditRun.id.desc()).limit(1))
     llm_ready = bool(is_llm_configured())
 
     if llm_findings > 0:
         code = "llm_found"
         summary = f"LLM 审计已产出 {llm_findings} 条发现。"
+    elif last:
+        status = {"completed": "已完成", "partial": "部分完成", "cancelled": "已停止",
+                  "failed": "执行失败"}.get(last.status, "执行中")
+        code = "llm_completed_no_new" if last.status == "completed" else "llm_" + last.status
+        summary = f"AI 审计 #{last.id} {status}，请在 AI 审计记录中查看任务覆盖和执行详情。"
+        llm_triggered = True
     elif not llm_fp_enabled and not llm_endpoint_enabled:
         code = "llm_disabled"
-        summary = "未开启自动 LLM 审计（误报审计与端点审计均关闭）。"
+        summary = "当前扫描未开启自动 AI 审计或误报研判。"
     elif (llm_fp_enabled or llm_endpoint_enabled) and not llm_ready:
         code = "llm_not_configured"
         summary = "已开启自动 LLM 审计，但未配置可用的 LLM API Key。"
@@ -1156,18 +1166,27 @@ async def _scan_resume_target(session: AsyncSession, scan: ScanTask) -> str | No
     if not scan.project_path or not Path(scan.project_path).is_dir():
         return None
 
+    from app.models import AuditRun
+    from app.services import audit_configuration as cfg
+    if scan.status == ScanStatus.LLM_AUDITING and scan.scan_kind != ScanKind.RETEST:
+        last = await session.scalar(select(AuditRun).where(AuditRun.scan_id == scan.id)
+                                    .order_by(AuditRun.id.desc()).limit(1))
+        if last and (cfg.engine._loads(last.config_snapshot, {}).get("audit_config") or {}).get("trigger") == "automatic":
+            # Keep the frozen run available for explicit continuation, even for zero SAST findings.
+            return "existing"
     sast_count = (
         await session.execute(
             select(func.count()).select_from(Finding).where(
                 Finding.scan_id == scan.id,
                 Finding.category == FindingCategory.SAST,
+                Finding.tool != "llm",
             )
         )
     ).scalar() or 0
     if int(sast_count) == 0:
         return "sast"
 
-    if settings.llm_code_audit_enabled and is_llm_configured():
+    if (await cfg.resolve(session, scan.project_id, scan))["effective"]["auto"] and is_llm_configured():
         if not await _llm_audit_finished(session, scan.id):
             return "llm"
     return None
@@ -1181,9 +1200,14 @@ async def recover_stale_scans() -> StaleScanRecovery:
     stale_pending = [ScanStatus.PENDING]
     result = StaleScanRecovery()
 
+    from app.models import AuditLease
     async with async_session() as session:
+        leased = set((await session.scalars(select(AuditLease.scan_id).where(
+            AuditLease.expires_at > datetime.now(timezone.utc).timestamp()))).all())
         stmt = select(ScanTask).where(ScanTask.status.in_(resume_on_restart))
         for scan in (await session.execute(stmt)).scalars().all():
+            if scan.id in leased:
+                continue
             target = await _scan_resume_target(session, scan)
             if target == "sast":
                 scan.status = ScanStatus.SCANNING
@@ -1191,10 +1215,16 @@ async def recover_stale_scans() -> StaleScanRecovery:
                 scan.progress = max(scan.progress or 0, 5)
                 scan.progress_message = "服务重启后正在恢复 SAST 扫描…"
                 result.sast_resume_ids.append(scan.id)
+            elif target == "existing":
+                scan.status = ScanStatus.COMPLETED
+                scan.progress = 100
+                scan.error_message = None
+                scan.completed_at = datetime.now(timezone.utc)
+                scan.progress_message = "SAST 已结束，服务重启后请在 AI 审计记录中查看或继续原运行"
             elif target == "llm":
                 scan.status = ScanStatus.LLM_AUDITING
                 scan.error_message = None
-                scan.progress_message = "服务重启后正在恢复 LLM 端点审计…"
+                scan.progress_message = "服务重启后正在恢复 AI 审计…"
                 result.llm_resume_ids.append(scan.id)
             else:
                 scan.status = ScanStatus.FAILED
@@ -1204,6 +1234,8 @@ async def recover_stale_scans() -> StaleScanRecovery:
 
         stmt = select(ScanTask).where(ScanTask.status.in_(complete_on_restart))
         for scan in (await session.execute(stmt)).scalars().all():
+            if scan.id in leased:
+                continue
             prior = scan.status
             prior_msg = scan.progress_message
             scan.status = ScanStatus.COMPLETED
@@ -1225,6 +1257,8 @@ async def recover_stale_scans() -> StaleScanRecovery:
             ScanTask.error_message == STALE_RESTART_ERROR,
         )
         for scan in (await session.execute(stmt)).scalars().all():
+            if scan.id in leased:
+                continue
             target = await _scan_resume_target(session, scan)
             if target == "sast":
                 scan.status = ScanStatus.SCANNING
@@ -1232,10 +1266,16 @@ async def recover_stale_scans() -> StaleScanRecovery:
                 scan.progress = max(scan.progress or 0, 5)
                 scan.progress_message = "服务重启后正在恢复 SAST 扫描…"
                 result.sast_resume_ids.append(scan.id)
+            elif target == "existing":
+                scan.status = ScanStatus.COMPLETED
+                scan.progress = 100
+                scan.error_message = None
+                scan.completed_at = datetime.now(timezone.utc)
+                scan.progress_message = "SAST 已结束，服务重启后请在 AI 审计记录中查看或继续原运行"
             elif target == "llm":
                 scan.status = ScanStatus.LLM_AUDITING
                 scan.error_message = None
-                scan.progress_message = "服务重启后正在恢复 LLM 端点审计…"
+                scan.progress_message = "服务重启后正在恢复 AI 审计…"
                 result.llm_resume_ids.append(scan.id)
             else:
                 finding_count = int(
@@ -1280,9 +1320,26 @@ async def recover_stale_scans() -> StaleScanRecovery:
         return result
 
 
+async def _resume_ai_stage(scan_id: int):
+    async with async_session() as db:
+        scan = await db.get(ScanTask, scan_id)
+        if not scan:
+            return
+        retest = scan.scan_kind == ScanKind.RETEST
+    if retest:
+        await run_llm_audit_pipeline(scan_id)
+        return
+    message = await run_configured_audit(scan_id)
+    async with async_session() as db:
+        scan = await db.get(ScanTask, scan_id)
+        if scan:
+            await _update_scan(db, scan, status=ScanStatus.COMPLETED, progress=100,
+                               completed_at=datetime.now(timezone.utc), progress_message=message)
+
+
 async def resume_interrupted_scans_after_restart() -> StaleScanRecovery:
     """Recover DB rows and relaunch pipelines killed by process restart."""
-    from app.services.scan_runtime import launch_llm_audit_pipeline, launch_sast_pipeline
+    from app.services.scan_runtime import schedule_scan_pipeline, launch_sast_pipeline
 
     recovery = await recover_stale_scans()
     for scan_id in recovery.sast_resume_ids:
@@ -1293,7 +1350,7 @@ async def resume_interrupted_scans_after_restart() -> StaleScanRecovery:
         except Exception:
             logger.exception("Auto-resume SAST failed for scan_id=%s", scan_id)
     for scan_id in recovery.llm_resume_ids:
-        launch_llm_audit_pipeline(scan_id)
+        schedule_scan_pipeline(scan_id, _resume_ai_stage(scan_id))
         logger.info("Auto-resumed LLM audit pipeline for scan_id=%s", scan_id)
     return recovery
 
@@ -1380,6 +1437,11 @@ async def start_scan_task(scan_id: int, *, source: str = "manual") -> None:
         if not scan:
             raise ValueError("扫描任务不存在")
 
+        from app.models import AuditLease
+        lease = await session.get(AuditLease, scan_id)
+        if lease and lease.expires_at > datetime.now(timezone.utc).timestamp():
+            raise ValueError("该扫描已有审计任务正在执行中")
+
         # Allow SAST after LLM-only audit, and reclaim zombie rows left by process restart
         # (DB still says scanning but no in-process pipeline exists).
         reclaimable = (
@@ -1411,7 +1473,8 @@ async def start_scan_task(scan_id: int, *, source: str = "manual") -> None:
                 delete(Finding).where(
                     Finding.scan_id == scan_id,
                     Finding.category == FindingCategory.SAST,
-                    Finding.tool != "deep_audit",
+                    Finding.tool != "llm",
+                    Finding.tool.notin_(["deep_audit", "llm"]),
                 )
             )
             deleted_sast = int(result.rowcount or 0)
@@ -1505,6 +1568,7 @@ async def _finish_scan_paused(
                 select(func.count()).select_from(Finding).where(
                     Finding.scan_id == scan_id,
                     Finding.category == FindingCategory.SAST,
+                    Finding.tool != "llm",
                 )
             )
         ).scalar() or 0
@@ -1545,6 +1609,34 @@ async def _finish_scan_paused(
     await _log_event(scan_id, "用户暂停扫描", level="warning", phase="scan")
 
 
+async def run_configured_audit(scan_id: int) -> str:
+    from app.services import audit_configuration as cfg, deep_audit_service as deep
+    from app.models import AuditRun
+    async with async_session() as db:
+        scan = await db.get(ScanTask, scan_id)
+        if not scan:
+            return "扫描已不存在"
+        try:
+            result = await cfg.dispatch(db, scan, trigger="automatic")
+        except (ValueError, OSError, deep.ToolPolicyError, deep.BudgetExceeded) as exc:
+            return f"AI 审计未启动，{exc}"
+        rid = result["run_id"]
+        job = deep._active_runs.get(rid)
+        try:
+            await _update_scan(db, scan, status=ScanStatus.LLM_AUDITING, progress=90,
+                               progress_message=f"AI 审计 #{rid} 执行中")
+            if job:
+                await asyncio.shield(job)
+        except asyncio.CancelledError:
+            deep.request_cancel(rid)
+            raise
+        await db.commit()
+        run = await db.get(AuditRun, rid, populate_existing=True)
+        label = {"completed": "完成", "partial": "部分完成", "cancelled": "已取消",
+                 "failed": "失败"}.get(run.status if run else "", "中断")
+        return f"AI 审计 #{rid} {label}"
+
+
 async def _run_scan_pipeline_inner(scan_id: int) -> None:
     project_path: Path | None = None
     forced_langs: list[str] = []
@@ -1555,6 +1647,9 @@ async def _run_scan_pipeline_inner(scan_id: int) -> None:
         if not scan:
             logger.error("Scan pipeline aborted: scan_id=%s not found in database", scan_id)
             return
+        from app.services import audit_configuration as audit_cfg
+        automatic_ai = (await audit_cfg.resolve(session, scan.project_id, scan))["effective"]["auto"]
+        audit_message = ""
         project_path = Path(scan.project_path)
         scan_kind_value = scan.scan_kind.value if hasattr(scan.scan_kind, "value") else str(scan.scan_kind or "")
         if scan.project_id:
@@ -1816,10 +1911,10 @@ async def _run_scan_pipeline_inner(scan_id: int) -> None:
                     phase="suppression",
                 )
             await _log_event(scan_id, f"入库完成: {len(all_findings)} 条", phase="persist")
-            if not settings.llm_enabled and not settings.llm_code_audit_enabled:
+            if not settings.llm_enabled and not automatic_ai:
                 await _log_event(
                     scan_id,
-                    "SAST 扫描完成；误报审计与 LLM 端点审计请使用工具栏按钮手动触发",
+                    "SAST 扫描完成；误报审计与 AI 审计请使用工具栏按钮手动触发",
                     phase="persist",
                 )
             elif not settings.llm_enabled:
@@ -1848,7 +1943,7 @@ async def _run_scan_pipeline_inner(scan_id: int) -> None:
 
                 stmt = (
                     select(Finding)
-                    .where(Finding.scan_id == scan_id, Finding.category == FindingCategory.SAST)
+                    .where(Finding.scan_id == scan_id, Finding.category == FindingCategory.SAST, Finding.tool.notin_(AI_TOOLS))
                     .limit(50)
                 )
                 findings_db = (await session.execute(stmt)).scalars().all()
@@ -1919,7 +2014,7 @@ async def _run_scan_pipeline_inner(scan_id: int) -> None:
                 ai_results = []
             async with async_session() as session:
                 findings_db = (await session.execute(
-                    select(Finding).where(Finding.scan_id == scan_id, Finding.category == FindingCategory.SAST).limit(50)
+                    select(Finding).where(Finding.scan_id == scan_id, Finding.category == FindingCategory.SAST, Finding.tool.notin_(AI_TOOLS)).limit(50)
                 )).scalars().all()
                 apply_fp_results(findings_db, ai_results)
 
@@ -1957,6 +2052,7 @@ async def _run_scan_pipeline_inner(scan_id: int) -> None:
                     select(Finding).where(
                         Finding.scan_id == scan_id,
                         Finding.category == FindingCategory.SAST,
+                        Finding.tool.notin_(AI_TOOLS),
                         Finding.message_zh.is_(None),
                     )
                 )).scalars().all()
@@ -1974,28 +2070,23 @@ async def _run_scan_pipeline_inner(scan_id: int) -> None:
             await _finish_scan_paused(scan_id, all_findings, scanner_summary, semgrep_version)
             return
 
-        if settings.llm_code_audit_enabled:
+        if automatic_ai:
             if not is_llm_configured():
-                await _log_event(
-                    scan_id,
-                    "已开启自动 LLM 端点审计，但未配置 LLM API Key，已跳过（扫描仍完成）",
-                    level="warning",
-                    phase="llm",
-                )
-            else:
-                if scan_kind_value == ScanKind.RETEST.value:
-                    await _log_event(
-                        scan_id,
-                        "SAST 完成后改为核实上次 LLM 发现是否已修复（复测任务不跑发现式端点审计）",
-                        phase="llm",
-                    )
-                else:
-                    await _log_event(scan_id, "SAST 完成后自动开始 LLM 端点审计", phase="llm")
+                audit_message = "AI 审计未启动，请先配置模型"
+            elif scan_kind_value == ScanKind.RETEST.value:
+                if not scan.parent_scan_id:
+                    raise ValueError("复测缺少原扫描记录")
                 await run_llm_audit_pipeline(scan_id)
                 try:
                     await _notify_feishu_scan_completed(scan_id)
                 except Exception as exc:
-                    logger.warning("Feishu notify (scan complete after LLM) failed: %s", exc)
+                    logger.warning("Feishu notify failed: %s", exc)
+                return
+            else:
+                audit_message = await run_configured_audit(scan_id)
+            await _log_event(scan_id, audit_message, phase="llm")
+            if is_scan_cancel_requested(scan_id):
+                await _finish_scan_paused(scan_id, all_findings, scanner_summary, semgrep_version)
                 return
 
         async with async_session() as session:
@@ -2009,7 +2100,7 @@ async def _run_scan_pipeline_inner(scan_id: int) -> None:
                     scan,
                     status=ScanStatus.COMPLETED,
                     progress=100,
-                    progress_message="扫描完成",
+                    progress_message="扫描完成" + (" · " + audit_message if audit_message else ""),
                     total_findings=total,
                     completed_at=datetime.now(timezone.utc),
                 )
@@ -2095,6 +2186,7 @@ async def create_upload_scan(
     send_html_report: bool = True,
     report_severities: list[str] | None = None,
     scan_languages: list[str] | None = None,
+    ai_audit: dict | str | None = None,
 ) -> ScanTask:
     scan_id = uuid.uuid4().hex[:12]
     work_dir = settings.uploads_dir / scan_id
@@ -2128,6 +2220,9 @@ async def create_upload_scan(
         notes=project.notes,
     )
     session.add(scan)
+    if ai_audit is not None:
+        from app.services.audit_configuration import store_scan_options
+        await store_scan_options(session, scan, ai_audit)
     project.updated_at = datetime.now(timezone.utc)
     await session.commit()
     await session.refresh(scan)
@@ -2180,6 +2275,7 @@ async def create_gitlab_scan(
     report_severities: list[str] | None = None,
     enforce_allowed_host: bool = True,
     scan_languages: list[str] | None = None,
+    ai_audit: dict | str | None = None,
 ) -> ScanTask:
     normalized_url = normalize_gitlab_url(project_url)
 
@@ -2273,6 +2369,9 @@ async def create_gitlab_scan(
         notes=project.notes,
     )
     session.add(scan)
+    if ai_audit is not None:
+        from app.services.audit_configuration import store_scan_options
+        await store_scan_options(session, scan, ai_audit)
     project.source_url = normalized_url
     project.default_branch = actual_branch
     project.updated_at = datetime.now(timezone.utc)
@@ -2543,7 +2642,10 @@ async def get_scan_stats(session: AsyncSession, scan_id: int) -> dict:
         or 0
     )
 
-    by_category["llm"] = by_category.get(FindingCategory.BUSINESS_LOGIC.value, 0) + by_category.get(
+    llm_sast = int(await session.scalar(select(func.count()).select_from(Finding).where(
+        Finding.scan_id == scan_id, Finding.category == FindingCategory.SAST, Finding.tool.in_(("llm", "deep_audit")))) or 0)
+    by_category["sast"] = by_category.get("sast", 0) - llm_sast
+    by_category["llm"] = llm_sast + by_category.get(FindingCategory.BUSINESS_LOGIC.value, 0) + by_category.get(
         FindingCategory.AUTHORIZATION.value, 0
     )
 
@@ -2963,6 +3065,14 @@ async def execute_finding_poc(
         raise ValueError(str(exc)) from exc
 
 
+AI_TOOLS = ("llm", "deep_audit")
+
+
+def _ai_review_clause():
+    # Preserve human decisions, including explicit dismissals and fixes.
+    return and_(Finding.tool.in_(AI_TOOLS), Finding.review_status == ReviewStatus.UNREVIEWED)
+
+
 async def analyze_scan_findings(
     session: AsyncSession,
     scan_id: int,
@@ -2974,27 +3084,25 @@ async def analyze_scan_findings(
     if not scan:
         raise ValueError("Scan not found")
 
-    base_stmt = select(Finding).where(
-        Finding.scan_id == scan_id,
-        Finding.category == FindingCategory.SAST,
-    )
-    all_sast = (await session.execute(base_stmt)).scalars().all()
-    pending_count = sum(1 for f in all_sast if f.ai_verdict == AiVerdict.PENDING)
-    already_audited = len(all_sast) - pending_count
-
-    stmt = base_stmt
+    eligible = and_(Finding.category == FindingCategory.SAST, Finding.tool.notin_(("llm", "deep_audit")))
     if finding_ids:
-        stmt = stmt.where(Finding.id.in_(finding_ids))
-    elif force:
-        stmt = stmt.limit(max_findings)
-    else:
-        stmt = stmt.where(Finding.ai_verdict == AiVerdict.PENDING).limit(max_findings)
+        eligible = or_(eligible, _ai_review_clause())
+    base_stmt = select(Finding).where(Finding.scan_id == scan_id, eligible)
+    if finding_ids:
+        base_stmt = base_stmt.where(Finding.id.in_(finding_ids))
+    all_selected = (await session.execute(base_stmt)).scalars().all()
+    pending_count = sum(1 for f in all_selected if f.ai_verdict == AiVerdict.PENDING)
+    already_audited = len(all_selected) - pending_count
 
-    findings_db = (await session.execute(stmt)).scalars().all()
+    findings_db = all_selected if finding_ids or force else [f for f in all_selected if f.ai_verdict == AiVerdict.PENDING]
+    if not finding_ids:
+        findings_db = findings_db[:max_findings]
     if not findings_db:
-        if not force and already_audited > 0:
+        if finding_ids:
+            msg = "所选记录中没有可研判的发现。已人工复核的 AI 发现会跳过。"
+        elif not force and already_audited > 0:
             msg = f"已有 {already_audited} 条完成误报审计，无待分析项。再次点击将重新审计。"
-        elif not all_sast:
+        elif not all_selected:
             msg = "当前扫描无 SAST 漏洞，无需误报审计。"
         elif not is_llm_configured():
             msg = "请先在系统设置中配置 LLM API Key，再执行误报审计。"
@@ -3007,6 +3115,9 @@ async def analyze_scan_findings(
             "message": msg,
         }
 
+    ai_rows = [f for f in findings_db if f.tool in AI_TOOLS]
+    static_rows = [f for f in findings_db if f.tool not in AI_TOOLS]
+    updated = await _review_ai_rows(session, scan, ai_rows)
     payload = [
         {
             "id": f.id,
@@ -3017,12 +3128,13 @@ async def analyze_scan_findings(
             "line_start": f.line_start,
             "code_snippet": f.code_snippet,
         }
-        for f in findings_db
+        for f in static_rows
     ]
-    results = await analyze_findings(payload, Path(scan.project_path))
-    apply_fp_results(findings_db, results)
+    if static_rows:
+        results = await analyze_findings(payload, Path(scan.project_path))
+        updated += apply_fp_results(static_rows, results)
 
-    missing_zh = [f for f in findings_db if not f.message_zh]
+    missing_zh = [f for f in static_rows if not f.message_zh]
     if missing_zh:
         zh_map = await translate_finding_messages(
             [{"id": f.id, "message": f.message} for f in missing_zh]
@@ -3032,16 +3144,17 @@ async def analyze_scan_findings(
                 f.message_zh = zh_map[f.id]
 
     await session.commit()
-    action = "重新审计" if force else "审计"
     return {
-        "analyzed": len(findings_db),
-        "pending": max(0, pending_count - len(findings_db)),
+        "analyzed": updated,
+        "pending": sum(f.ai_verdict == AiVerdict.PENDING for f in all_selected),
         "already_audited": already_audited,
-        "message": f"已{action} {len(findings_db)} 条 SAST 漏洞。",
+        "message": f"快速研判已更新 {updated}/{len(findings_db)} 条发现。",
     }
 
 
 def _is_sast_deep_pending(finding) -> bool:
+    if finding.tool in AI_TOOLS:
+        return is_llm_pending_review(finding)
     return not parse_finding_metadata(finding.metadata_json).get("sast_deep_reviewed")
 
 
@@ -3066,16 +3179,14 @@ def _sast_recon_priority(finding) -> tuple:
 
 
 def _deep_audit_eligible_clause():
-    """SAST (semgrep/codeql) or LLM endpoint-audit findings eligible for deep flow audit."""
+    """Supported SAST results and AI findings awaiting human review."""
     return or_(
         and_(
             Finding.category == FindingCategory.SAST,
+            Finding.tool != "llm",
             Finding.tool.in_(["semgrep", "codeql"]),
         ),
-        and_(
-            Finding.tool == "llm",
-            Finding.category.in_([FindingCategory.BUSINESS_LOGIC, FindingCategory.AUTHORIZATION]),
-        ),
+        _ai_review_clause(),
     )
 
 
@@ -3152,7 +3263,7 @@ async def analyze_sast_deep_findings(
         if not force and already_audited > 0:
             msg = f"已有 {already_audited} 条完成深度研判，无待分析项。再次点击将重新研判。"
         elif not all_eligible:
-            msg = "当前扫描无可用于深度研判的发现（SAST 或 LLM 端点审计）。"
+            msg = "当前扫描没有可研判的 SAST、LLM 或多 Agent 发现。"
         elif not is_llm_configured():
             msg = "请先在系统设置中配置 LLM API Key。"
         else:
@@ -3165,9 +3276,13 @@ async def analyze_sast_deep_findings(
         }
 
     project_path = Path(scan.project_path)
+    agent_rows = [f for f in findings_db if f.tool in AI_TOOLS]
+    agent_updated = 0
     with_flow: list = []
     without_flow: list = []
     for f in findings_db:
+        if f.tool in AI_TOOLS:
+            continue
         meta = parse_finding_metadata(f.metadata_json)
         item = {
             "id": f.id,
@@ -3183,7 +3298,7 @@ async def analyze_sast_deep_findings(
             "metadata_json": f.metadata_json,
             "ai_reason": f.ai_reason,
         }
-        if f.tool == "llm" or not _has_tool_taint_flow(meta):
+        if not _has_tool_taint_flow(meta):
             without_flow.append((f, item))
         else:
             with_flow.append((f, item))
@@ -3192,7 +3307,7 @@ async def analyze_sast_deep_findings(
 
     tasks: list[dict] = []
     for f, _ in without_flow:
-        prefix = "LLM" if f.tool == "llm" else _short_rule(f.rule_id)
+        prefix = _short_rule(f.rule_id)
         tasks.append(
             {
                 "id": f"recon-{f.id}",
@@ -3212,15 +3327,32 @@ async def analyze_sast_deep_findings(
             }
         )
 
+    if agent_rows:
+        tasks.append({"id": "agent-review", "kind": "batch", "status": "pending",
+                      "label": f"Reviewer 复核（{len(agent_rows)} 条）"})
+
     if track_progress:
         init_sast_deep_progress(
             scan_id,
             tasks,
-            message=f"共 {len(tasks)} 项任务（追认 {len(without_flow)} · 批量 {len(with_flow)}）",
+            message=f"共 {len(tasks)} 项任务（追认 {len(without_flow)} · 批量 {len(with_flow) + len(agent_rows)}）",
         )
         scan.progress = 1
         scan.progress_message = f"深度研判进行中：0/{len(tasks)}"
         await session.commit()
+
+    if agent_rows:
+        check_sast_deep_cancel(scan_id)
+        if track_progress:
+            update_sast_deep_progress(scan_id, phase="batch", current_task_id="agent-review",
+                                      task_id="agent-review", task_status="running",
+                                      message=f"正在复核 {len(agent_rows)} 条多 Agent 发现")
+        agent_updated = await _review_ai_rows(session, scan, agent_rows, check=lambda: check_sast_deep_cancel(scan_id))
+        await session.commit()
+        if track_progress:
+            update_sast_deep_progress(scan_id, task_id="agent-review",
+                                      task_status="done" if agent_updated else "skipped",
+                                      task_detail=f"已更新 {agent_updated}/{len(agent_rows)} 条")
 
     reconstructed = 0
     for idx, (f, item) in enumerate(without_flow):
@@ -3352,13 +3484,13 @@ async def analyze_sast_deep_findings(
 
     await session.commit()
     action = "重新研判" if force else "深度研判"
-    llm_count = sum(1 for f, _ in without_flow if f.tool == "llm")
-    sast_recon = len(without_flow) - llm_count
-    parts = [f"已{action} {len(findings_db)} 条"]
+    sast_recon = len(without_flow)
+    analyzed = len(findings_db) - len(agent_rows) + agent_updated
+    parts = [f"已{action} {analyzed} 条"]
+    if agent_rows:
+        parts.append(f"Reviewer 复核更新 {agent_updated}/{len(agent_rows)} 条")
     if reconstructed:
         parts.append(f"其中 {reconstructed} 条完成 AI 数据流追认")
-    if llm_count:
-        parts.append(f"含 LLM 发现 {llm_count} 条")
     if with_flow:
         parts.append(f"{len(with_flow)} 条基于 SAST 工具污点流")
     elif sast_recon:
@@ -3367,8 +3499,8 @@ async def analyze_sast_deep_findings(
     if track_progress:
         finish_sast_deep_progress(scan_id, status="done", message=message)
     return {
-        "analyzed": len(findings_db),
-        "pending": max(0, pending_count - len(findings_db)),
+        "analyzed": analyzed,
+        "pending": sum(_is_sast_deep_pending(f) for f in all_eligible),
         "already_audited": already_audited,
         "message": message,
         "reconstructed": reconstructed,
@@ -3489,27 +3621,28 @@ async def preview_sast_deep_start(
         recon = sum(
             1
             for f in findings_db
-            if f.tool == "llm" or not _has_tool_taint_flow(parse_finding_metadata(f.metadata_json))
+            if f.tool not in AI_TOOLS and not _has_tool_taint_flow(parse_finding_metadata(f.metadata_json))
         )
         llm_n = sum(1 for f in findings_db if f.tool == "llm")
-        batch_n = len(findings_db) - recon
-        detail = f"数据流追认 {recon}"
-        if llm_n:
-            detail += f"（含 LLM {llm_n}）"
+        agent_n = sum(f.tool in AI_TOOLS for f in findings_db)
+        batch_n = len(findings_db) - recon - agent_n
+        detail = f"Reviewer 复核 {agent_n}" if agent_n else ""
+        if recon:
+            detail += (" · " if detail else "") + f"数据流追认 {recon}"
         if batch_n:
-            detail += f" · 污点流批量 {batch_n}"
+            detail += (" · " if detail else "") + f"污点流批量 {batch_n}"
         return {
             "ok": True,
             "count": len(findings_db),
             "recon_count": recon,
-            "batch_count": batch_n,
+            "batch_count": batch_n + agent_n,
             "llm_count": llm_n,
             "pending": pending_count,
             "already_audited": already_audited,
             "force": force,
             "message": f"将后台深度研判 {len(findings_db)} 条（{detail}）",
         }
-    if not force and already_audited > 0:
+    if not finding_ids and not force and already_audited > 0:
         return {
             "ok": False,
             "count": 0,
@@ -3518,8 +3651,10 @@ async def preview_sast_deep_start(
             "suggest_force": True,
             "message": f"已有 {already_audited} 条完成深度研判，无待分析项。",
         }
-    if not all_eligible:
-        msg = "当前扫描无可用于深度研判的发现（SAST 或 LLM 端点审计）。"
+    if finding_ids:
+        msg = "所选记录中没有可深度研判的发现。已人工复核的 AI 发现会跳过。"
+    elif not all_eligible:
+        msg = "当前扫描没有可研判的 SAST、LLM 或多 Agent 发现。"
     elif not is_llm_configured():
         msg = "请先在系统设置中配置 LLM API Key。"
     else:
@@ -3532,6 +3667,71 @@ async def preview_sast_deep_start(
         "suggest_force": False,
         "message": msg,
     }
+
+
+def _review_payload(findings_db):
+    return [
+        {
+            "id": f.id,
+            "category": f.category.value,
+            "severity": f.severity.value,
+            "message": f.message,
+            "file_path": f.file_path,
+            "line_start": f.line_start,
+            "line_end": f.line_end,
+            "code_snippet": f.code_snippet,
+        }
+        for f in findings_db
+    ]
+
+
+async def _review_ai_rows(session, scan, rows, *, check=None):
+    """One entry point for existing AI findings. Never change human decisions."""
+    from app.models import AuditRun
+    from app.services.blackboard_service import has_finding_evidence
+    from app.services.evidence_score import evidence_score
+
+    if not rows:
+        return 0
+    origins = {f.id: parse_finding_metadata(f.metadata_json).get("deep_audit_run_id") for f in rows}
+    run_ids = {rid for rid in origins.values() if type(rid) is int}
+    runs = {run.id: run for run in await session.scalars(select(AuditRun).where(
+        AuditRun.scan_id == scan.id, AuditRun.id.in_(run_ids)))} if run_ids else {}
+    groups = {}
+    for f in rows:
+        rid = origins[f.id]
+        run = runs.get(rid) if type(rid) is int else None
+        config = parse_finding_metadata(run.config_snapshot) if run else {}
+        role = (config.get("stages") or {}).get("reviewer") or {}
+        key = (role.get("slug", "builtin-reviewer"), role.get("model_task", "deep"),
+               role.get("model_override"), role.get("system_prompt"))
+        groups.setdefault(key, (role, []))[1].append(f)
+
+    updated = 0
+    for (slug, *_), (role, group) in groups.items():
+        if check:
+            check()
+        results = await review_llm_findings(_review_payload(group), Path(scan.project_path), reviewer=role)
+        if check:
+            check()
+        if not results:
+            continue
+        # Recheck after the network call in case a human reviewed the record meanwhile.
+        current = list(await session.scalars(select(Finding).where(
+            Finding.scan_id == scan.id, Finding.id.in_([f.id for f in group]), _ai_review_clause()
+        ).execution_options(populate_existing=True)))
+        for f in current:
+            if not apply_llm_review_results([f], results):
+                continue
+            meta = parse_finding_metadata(f.metadata_json)
+            rid = origins[f.id]
+            run = runs.get(rid) if type(rid) is int else None
+            revision = run.repository_revision if run and run.repository_revision == meta.get("repository_revision") else ""
+            linked = bool(revision and await has_finding_evidence(session, f, run_id=rid))
+            meta["reviewer"] = {"slug": slug, "evidence": evidence_score(f, revision=revision, linked=linked)}
+            f.metadata_json = json.dumps(meta, ensure_ascii=False)
+            updated += 1
+    return updated
 
 
 async def review_llm_scan_findings(
@@ -3547,8 +3747,7 @@ async def review_llm_scan_findings(
 
     base_stmt = select(Finding).where(
         Finding.scan_id == scan_id,
-        Finding.tool == "llm",
-        Finding.category.in_([FindingCategory.BUSINESS_LOGIC, FindingCategory.AUTHORIZATION]),
+        _ai_review_clause(),
     )
     all_llm = (await session.execute(base_stmt)).scalars().all()
     pending_count = sum(1 for f in all_llm if is_llm_pending_review(f))
@@ -3569,7 +3768,7 @@ async def review_llm_scan_findings(
         if not force and already_audited > 0:
             msg = f"已有 {already_audited} 条完成 AI 复审，无待复审项。再次点击将重新复审。"
         elif not all_llm:
-            msg = "当前扫描无 LLM 深度审计发现，请先执行 LLM 深度审计。"
+            msg = "当前扫描没有可供复核的 LLM 或多 Agent 发现。"
         elif not is_llm_configured():
             msg = "请先在系统设置中配置 LLM API Key，再执行 AI 复审。"
         else:
@@ -3581,30 +3780,14 @@ async def review_llm_scan_findings(
             "message": msg,
         }
 
-    payload = [
-        {
-            "id": f.id,
-            "category": f.category.value,
-            "severity": f.severity.value,
-            "message": f.message,
-            "file_path": f.file_path,
-            "line_start": f.line_start,
-            "line_end": f.line_end,
-            "code_snippet": f.code_snippet,
-            "ai_reason": f.ai_reason,
-            "ai_confidence": f.ai_confidence,
-        }
-        for f in findings_db
-    ]
-    results = await review_llm_findings(payload, Path(scan.project_path))
-    apply_llm_review_results(findings_db, results)
+    updated = await _review_ai_rows(session, scan, findings_db)
     await session.commit()
     action = "重新复审" if force else "复审"
     return {
-        "analyzed": len(findings_db),
-        "pending": max(0, pending_count - len(findings_db)),
+        "analyzed": updated,
+        "pending": sum(is_llm_pending_review(f) for f in all_llm),
         "already_audited": already_audited,
-        "message": f"已{action} {len(findings_db)} 条 LLM 发现。",
+        "message": f"已{action} {updated}/{len(findings_db)} 条 AI 发现。",
     }
 
 

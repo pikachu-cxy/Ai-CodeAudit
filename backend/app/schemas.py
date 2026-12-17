@@ -65,6 +65,7 @@ class AuthConfigOut(BaseModel):
 
 
 class ScanCreateGitLab(BaseModel):
+    ai_audit: dict | None = None
     name: str | None = None
     project_url: str = Field(..., description="完整 GitLab 项目地址，如 https://gitlab.com/group/project.git")
     branch: str = "main"
@@ -263,6 +264,7 @@ class ProjectWhitelistCreate(BaseModel):
 
 
 class ProjectCreateGitLabScan(BaseModel):
+    ai_audit: dict | None = None
     name: str | None = None
     project_url: str | None = None
     branch: str | None = None
@@ -1093,10 +1095,19 @@ class LlmDiagnosisOut(BaseModel):
 
 
 class LlmAuditRequest(BaseModel):
+    expected_config: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
+    plan_id: str | None = Field(default=None, pattern='^[0-9a-f]{32}$')
+    ai_audit: dict | None = None
+    reviewer_slug: str | None = Field(default=None, min_length=2, max_length=64)
+    reporter_slug: str | None = Field(default=None, min_length=2, max_length=64)
+    worker_slugs: list[str] | None = Field(default=None, min_length=1, max_length=3)
     categories: list[FindingCategory] = Field(
         default_factory=list,
         description="可选侧重点：business_logic / authorization；为空时由 LLM 自主发挥",
     )
+    skills: list[dict[str, str]] = Field(default_factory=list, max_length=6)
+    profile: str = "balanced"
+    budget: dict[str, int] = Field(default_factory=dict)
 
 
 class ReportFilters(BaseModel):

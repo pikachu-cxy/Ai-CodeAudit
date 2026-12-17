@@ -11,9 +11,9 @@ import asyncio
 import json
 import time
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -32,14 +32,61 @@ class DeepAuditBudgetSettings(BaseModel):
 
 
 
+FEE_SETTING_KEY = "audit:fees:v1"
+
+
+class UnlimitedFees(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    mode: Literal["unlimited"] = "unlimited"
+
+
+class FeeReminder(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    mode: Literal["notify"]
+    threshold_cny: float = Field(ge=1e-6, le=1e12)
+    input_per_million: float = Field(ge=0, le=1e12)
+    output_per_million: float = Field(ge=0, le=1e12)
+
+    @model_validator(mode="after")
+    def check_rates(self) -> FeeReminder:
+        if not (self.input_per_million or self.output_per_million):
+            raise ValueError("请至少填写一项大于 0 的单价。")
+        return self
+
+
+SYSTEM_DEFAULTS_KEY = "audit:defaults:system"
+DEFAULT_AUDIT_ROUNDS = 30
+
+
+async def system_defaults(db: AsyncSession) -> dict:
+    return json.loads(await get_system_setting(db, SYSTEM_DEFAULTS_KEY, "{}"))
+
+
+class BudgetForm(DeepAuditBudgetSettings):
+    default_rounds: int | None = Field(default=None, ge=3, le=80)
+    fees: UnlimitedFees | FeeReminder | None = Field(default=None, discriminator="mode")
+
+
+async def get_fee_settings(db: AsyncSession) -> UnlimitedFees | FeeReminder | None:
+    raw = await get_system_setting(db, FEE_SETTING_KEY)
+    if not raw:
+        return None
+    return TypeAdapter(UnlimitedFees | FeeReminder).validate_json(raw)
+
+
 class BudgetExceeded(RuntimeError):
     """Raised when a run hits one of its hard execution limits."""
 
     def __init__(self, dimension: str, limit: float, used: float):
+        self.required = None
         self.dimension = dimension
         self.limit = limit
         self.used = used
         super().__init__(f"深度审计预算耗尽（{dimension}: {used:.0f}/{limit:.0f}）")
+
+
+class TaskBudgetExceeded(BudgetExceeded):
+    """A task reached its share of the original run budget."""
 
 
 class RoleBudgetExceeded(BudgetExceeded):
@@ -142,14 +189,21 @@ class BudgetPolicy:
         }
 
 
-async def save_deep_audit_budget(db: AsyncSession, budget: DeepAuditBudgetSettings) -> None:
-    await set_system_setting(db, BUDGET_SETTING_KEY, budget.model_dump_json())
+async def save_deep_audit_budget(db: AsyncSession, budget: BudgetForm) -> None:
+    if budget.default_rounds is not None:
+        defaults = await system_defaults(db)
+        defaults["rounds"] = budget.default_rounds
+        await set_system_setting(db, SYSTEM_DEFAULTS_KEY, json.dumps(defaults))
+    if budget.fees is not None:
+        await set_system_setting(db, FEE_SETTING_KEY, budget.fees.model_dump_json())
+    await set_system_setting(db, BUDGET_SETTING_KEY, budget.model_dump_json(exclude={"fees", "default_rounds"}))
     await db.commit()
 
 
 def estimate_tokens(text: str) -> int:
-    """Conservative fallback when a provider does not return ``usage``."""
-    return max(1, len((text or "").encode("utf-8")) + 1)
+    """Fallback for unknown providers. Keep the byte ceiling for unmetered calls."""
+    return len(text.encode("utf-8")) + 1
+
 
 
 @dataclass
@@ -296,6 +350,15 @@ class BudgetHandle:
     policy: BudgetPolicy
     usage: dict[str, int] = field(default_factory=lambda: {"llm_rounds": 0, "tool_calls": 0, "total_tokens": 0})
 
+    task_caps: dict[str, int] = field(default_factory=dict)
+
+    def limit_task(self, previous: dict) -> None:
+        # One handle per task. Restarts must not replenish a task's allowance.
+        for key in ("llm_rounds", "total_tokens"):
+            self.task_caps[key] = (getattr(self.run.policy, "max_" + key) + 1) // 2
+            self.usage[key] = int(previous.get(key) or 0)
+        self.usage["tool_calls"] = int(previous.get("tool_calls") or 0)
+
     def _used(self, dimension: str) -> int:
         return self.run.role_usage.get(self.key, {}).get(dimension, 0)
 
@@ -306,6 +369,9 @@ class BudgetHandle:
             counts[dimension] = counts.get(dimension, 0) + amount
 
     def _check_role(self, dimension: str, amount: int = 1) -> None:
+        cap = self.task_caps.get(dimension)
+        if cap is not None and self.usage[dimension] + amount > cap:
+            raise TaskBudgetExceeded(dimension, cap, self.usage[dimension])
         limit = getattr(self.policy, "max_" + dimension)
         used = self._used(dimension)
         if self.key and used + amount > limit:
@@ -323,17 +389,30 @@ class BudgetHandle:
         async with self.run.write_lock:
             await update_run(db, audit_run, budget_usage=self.run.snapshot())
 
+    _metered_prefix: str = ""
+    _metered_tokens: int = 0
+
     async def reserve_llm(self, prompt: str, check) -> tuple[object, int]:
         estimate = estimate_tokens(prompt)
+        if self._metered_prefix and prompt.startswith(self._metered_prefix):
+            # Same task/model, exact serialized message prefix already billed by the provider.
+            delta = prompt[len(self._metered_prefix):]
+            estimate = min(estimate, self._metered_tokens + estimate_tokens(delta) + 32)
         while True:
             check()
             self.run.check_llm()
             self._check_role("llm_rounds")
-            self._check_role("total_tokens", estimate + 1)
+            try:
+                self._check_role("total_tokens", estimate + 1)
+            except (TaskBudgetExceeded, RoleBudgetExceeded) as exc:
+                exc.required = estimate + 1
+                raise
             available = self.run.policy.max_total_tokens - self.run.total_tokens - estimate
             if available < 1:
                 self.run._fail("total_tokens", self.run.policy.max_total_tokens, self.run.total_tokens + estimate)
             available -= self.run.reserved()
+            if self.task_caps:
+                available = min(available, self.task_caps["total_tokens"] - self.usage["total_tokens"] - estimate)
             if self.key:
                 available = min(available, self.policy.max_total_tokens - self._used("total_tokens")
                                 - self.run.reserved(self.key) - estimate)
@@ -352,6 +431,9 @@ class BudgetHandle:
                 raise
 
     def settle_llm(self, slot, prompt: str, text: str, usage: dict | None, elapsed_ms: int) -> None:
+        if prompt.endswith("]") and (usage or {}).get("prompt_tokens", 0):
+            self._metered_prefix = prompt[:-1]
+            self._metered_tokens = int(usage["prompt_tokens"])
         self.run._reservations.pop(slot)
         before = self.run.total_tokens
         self.run.consume_llm(prompt_text=prompt, completion_text=text, usage=usage, elapsed_ms=elapsed_ms)

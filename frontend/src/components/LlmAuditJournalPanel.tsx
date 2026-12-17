@@ -330,7 +330,7 @@ export function LlmAuditJournalPanel({ scan, entries, onPause, pausing }: Props)
             )}
             {Number(iterationLimit.payload.findings_so_far) === 0 && (
               <p className="mt-2 text-slate-500 text-[10px]">
-                建议在设置中提高「验证阶段安全上限」后重新审计。
+                建议在设置中提高「端点验证轮次上限」后重新审计。
               </p>
             )}
           </JournalBlock>

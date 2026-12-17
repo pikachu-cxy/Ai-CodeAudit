@@ -3,10 +3,11 @@ from datetime import datetime, timezone
 from typing import List, Optional
 
 from sqlalchemy import (
-    Boolean, DateTime, Enum, Float, ForeignKey, Index, Integer, JSON, String,
+    Boolean, DateTime, Enum, Float, ForeignKey, Index, Integer, JSON, String, LargeBinary,
     Text, UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.dialects.mysql import MEDIUMTEXT, LONGBLOB
 
 from app.database import Base
 
@@ -397,7 +398,44 @@ class PlatformAuditLog(Base):
 # the SAME Finding entity through AuditFact.finding_id.
 
 
+
+class AuditSkillFile(Base):
+    __tablename__ = "audit_skill_files"
+    definition_id: Mapped[int] = mapped_column(ForeignKey("audit_skill_definitions.id", ondelete="CASCADE"), primary_key=True)
+    path_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    path: Mapped[str] = mapped_column(Text)
+    document: Mapped[bool] = mapped_column(Boolean)
+    content: Mapped[bytes] = mapped_column(LargeBinary().with_variant(LONGBLOB(), "mysql"))
+
+
+class ScanAuditOptions(Base):
+    __tablename__ = "scan_audit_options"
+    scan_id: Mapped[int] = mapped_column(ForeignKey("scan_tasks.id", ondelete="CASCADE"), primary_key=True)
+    options: Mapped[dict] = mapped_column(JSON)
+
+
+class AuditPlan(Base):
+    __tablename__ = "audit_plans"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    scan_id: Mapped[int] = mapped_column(ForeignKey("scan_tasks.id", ondelete="CASCADE"))
+    revision: Mapped[str] = mapped_column(String(128))
+    digest: Mapped[str] = mapped_column(String(64))
+    expires_at: Mapped[int] = mapped_column(Integer)
+    payload: Mapped[dict] = mapped_column(JSON)
+
+
+class AuditLease(Base):
+    __tablename__ = "audit_leases"
+    scan_id: Mapped[int] = mapped_column(ForeignKey("scan_tasks.id", ondelete="CASCADE"), primary_key=True)
+    owner: Mapped[str] = mapped_column(String(32), unique=True)
+    kind: Mapped[str] = mapped_column(String(32))
+    run_id: Mapped[Optional[int]] = mapped_column(Integer)
+    expires_at: Mapped[int] = mapped_column(Integer)
+    cancelled: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
 class AuditRunStatus(str, enum.Enum):
+    PARTIAL = "partial"
     PENDING = "pending"
     PLANNING = "planning"
     RUNNING = "running"
@@ -418,6 +456,22 @@ class AuditFactType(str, enum.Enum):
     CODE_FACT = "code_fact"                 # completed code investigation
     VULN_HYPOTHESIS = "vuln_hypothesis"     # unverified hypothesis
     CANDIDATE_FINDING = "candidate_finding" # evidence-backed candidate
+
+
+class AuditSkillDefinition(Base):
+    __tablename__ = "audit_skill_definitions"
+    __table_args__ = (UniqueConstraint("skill_id", "version", name="uq_audit_skill_version"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    skill_id: Mapped[str] = mapped_column(String(64))
+    version: Mapped[str] = mapped_column(String(32))
+    name: Mapped[str] = mapped_column(String(255))
+    sha256: Mapped[str] = mapped_column(String(64))
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    manifest: Mapped[dict] = mapped_column(JSON)
+    instructions: Mapped[str] = mapped_column(Text().with_variant(MEDIUMTEXT(), "mysql"))
+    files: Mapped[dict] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class AssetGraphSnapshot(Base):
@@ -446,7 +500,7 @@ class AuditRun(Base):
         ForeignKey("scan_tasks.id", ondelete="CASCADE"), index=True
     )
     status: Mapped[str] = mapped_column(String(32), default=AuditRunStatus.PENDING.value)
-    config_snapshot: Mapped[str] = mapped_column(Text, default="{}")
+    config_snapshot: Mapped[str] = mapped_column(Text().with_variant(MEDIUMTEXT(), "mysql"), default="{}")
     scope_json: Mapped[str] = mapped_column(Text, default="{}")
     repository_revision: Mapped[str] = mapped_column(String(128), default="")
     agent_slug: Mapped[str] = mapped_column(String(64), default="")
